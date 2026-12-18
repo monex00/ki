@@ -116,6 +116,7 @@ def main(argv=None):
         "error": errors,
         "alive": alive,
     }
+    report["image"] = str(stem.with_suffix(".png"))
     stem.with_suffix(".json").write_text(json.dumps(report, indent=2))
     print(stem.with_suffix(".png"))
     regrow = [

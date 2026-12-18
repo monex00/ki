@@ -1,6 +1,7 @@
 """The rule: numpy == torch, determinism, the alive mask,
 damage, weights on disk."""
 
+import json
 from dataclasses import replace
 
 import numpy as np
@@ -140,10 +141,16 @@ def test_training_runs_and_exports(tmp_path):
     """A few optimiser steps on a tiny grid: finite loss, weights the numpy
     model reads, the resolved params next to them, and the same twice."""
     entry = {"slug": "t", "target": "disc", "grid": 16, "arch": {"hidden": 32}}
-    cfg = Train(iters=3, batch=4, pool=8, steps=(4, 6), save_every=3, threads=2)
+    cfg = Train(
+        iters=3, batch=4, pool=8, steps=(4, 6), save_every=3, threads=2,
+        eval_seeds=2, eval_grow=5, eval_after=20, eval_every=5,
+    )  # fmt: skip
     w, losses = train("t", entry, cfg, tmp_path / "a", log=lambda *_: None)
     assert len(losses) == 3 and all(np.isfinite(losses))
-    assert (tmp_path / "a" / "params.json").exists()
+    for f in ("params.json", "eval.json", "eval.png", "loss.csv"):
+        assert (tmp_path / "a" / f).exists(), f
+    ev = json.loads((tmp_path / "a" / "eval.json").read_text())
+    assert ev["after_cut"] == [0, 5, 10, 15, 20] and np.shape(ev["error"]) == (2, 5)
     w_disk, arch, meta = load_weights(tmp_path / "a" / "weights.npz")
     assert arch.hidden == 32 and meta["target"]["size"] == 16
     assert np.abs(w_disk["w2"]).sum() > 0  # it learned something

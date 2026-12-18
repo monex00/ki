@@ -8,8 +8,9 @@
 # palette  : "paper" or "night"
 # status   : "candidate" until the author picks it, "test" for engine checks
 # grid     : grid side in cells (default Target.size)
-# [piece.arch], [piece.target_opts], [piece.damage], [piece.script], [piece.look]
-#          : overrides of the Arch, Target, Damage, Script, Look defaults
+# arch, target_opts, damage, script, look, train
+#          : tables of overrides of the Arch, Target, Damage, Script, Look,
+#            Train defaults
 
 [[piece]]
 slug = "disc"
@@ -28,7 +29,11 @@ target = "snowflake"
 signal = "none"
 palette = "night"
 status = "candidate"
-# to try: the isotropic perception against the plain one
+grid = 96
+# to try: the isotropic perception against the plain one (needs a
+# rotation-invariant loss to mean anything)
+train = { eval_grow = 300 }
+script = { grow = 300, regrow = 300 }
 
 [[piece]]
 slug = "fir"
@@ -37,6 +42,9 @@ target = "fir"
 signal = "none"
 palette = "paper"
 status = "candidate"
+grid = 96
+train = { eval_grow = 300 }
+script = { grow = 300, regrow = 300 }
 
 [[piece]]
 slug = "snowflake-star"

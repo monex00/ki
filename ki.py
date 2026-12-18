@@ -90,7 +90,7 @@ class Target:
 class Damage:
     """Wounds. During training a random one; in a render the piece's script."""
 
-    kinds: tuple = ("disc", "line")  # what training draws from
+    kinds: tuple = ("disc", "line", "half")  # what training draws from; half: a 50% cut
     radius: tuple = (0.05, 0.2)  # disc radius, fraction of the side (as the original)
     width: tuple = (0.04, 0.1)  # a line cut's width, fraction of the side
     spread: float = 0.25  # wound centres within this distance of the middle, fraction

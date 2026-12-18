@@ -37,6 +37,7 @@ from ki import (
     resolve,
     save_weights,
     seed_state,
+    wound,
 )
 
 
@@ -54,6 +55,10 @@ class Train:
     damage_n: int = 3  # the best states of each batch get a wound
     damage_after: int = 500  # but only from this step on: first learn to grow
     check_seeds: int = 16  # at each save: how many of this many seeds grow (log)
+    eval_seeds: int = 8  # at the end: this many seeds grown, cut in half, watched
+    eval_grow: int = 200  # steps from the seed before the 50% cut
+    eval_after: int = 2000  # steps after it: regrowth, then does it stay?
+    eval_every: int = 10  # error recorded every this many steps
     grad_eps: float = 1e-8  # per-layer gradient normalisation: g / (|g| + eps)
     log_every: int = 50
     save_every: int = 500
@@ -131,8 +136,18 @@ def seed_check(model, seed, cfg, gen, dev):
     return int(((s[..., ALIVE] > model.arch.alive_threshold).sum((1, 2)) > 9).sum())
 
 
+def train_config(entry, profile="cpu", **knobs):
+    """The Train of a run: defaults, the profile, the piece's [piece.train]
+    table, then knobs (command line, notebook). None knobs are ignored."""
+    over = {**PROFILES[profile], **entry.get("train", {})}
+    cfg = resolve(Train, over, **{k: v for k, v in knobs.items() if v is not None})
+    return replace(cfg, save_every=min(cfg.save_every, cfg.iters))
+
+
 def train(slug, entry, cfg, run_dir, log=print):
-    """Train one piece; write weights.npz, params.json and loss.csv to run_dir."""
+    """Train one piece; write weights.npz, params.json, loss.csv and, at the
+    end, eval.json and eval.png (regrowth after a 50% cut, long-run
+    stability) to run_dir."""
     arch, tgt_cfg, damage, _, _ = piece_params(entry)
     ink, alive = make_target(entry["target"], tgt_cfg)
     size = tgt_cfg.size
@@ -146,8 +161,9 @@ def train(slug, entry, cfg, run_dir, log=print):
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, [cfg.lr_decay_at], cfg.lr_gamma)
     target = torch.from_numpy(np.stack([ink, alive], -1)).to(dev)
-    seed = seed_state(size, arch)
-    pool = np.repeat(seed[None], cfg.pool, 0)
+    seed_np = seed_state(size, arch)
+    seed = torch.from_numpy(seed_np).to(dev)
+    pool = seed.repeat(cfg.pool, 1, 1, 1)  # on the device: no copies per step
 
     run_dir.mkdir(parents=True, exist_ok=True)
     params = {
@@ -157,6 +173,8 @@ def train(slug, entry, cfg, run_dir, log=print):
         "target": asdict(tgt_cfg),
         "damage": asdict(damage),
         "train": asdict(cfg),
+        "device": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
+        "torch": torch.__version__,
     }
     (run_dir / "params.json").write_text(json.dumps(params, indent=2))
     meta = {"piece": slug, "target": asdict(tgt_cfg), "train": asdict(cfg)}
@@ -167,15 +185,16 @@ def train(slug, entry, cfg, run_dir, log=print):
         return ((x[..., [INK, ALIVE]] - target) ** 2).mean((1, 2, 3))
 
     for it in range(1, cfg.iters + 1):
-        idx = rng.choice(cfg.pool, cfg.batch, replace=False)
-        x = pool[idx].copy()
+        idx = torch.from_numpy(rng.choice(cfg.pool, cfg.batch, replace=False)).to(dev)
+        x = pool[idx].clone()
         with torch.no_grad():
-            order = np.argsort(-per_sample(torch.from_numpy(x).to(dev)).cpu().numpy())
+            order = torch.argsort(per_sample(x), descending=True).cpu().numpy()
         x[order[0]] = seed  # the worst one starts over
         hurt = order[len(order) - cfg.damage_n :] if it > cfg.damage_after else []
         for k in hurt:  # the best ones get hurt
-            x[k] *= ~random_wound(size, rng, damage)[..., None]
-        s = torch.from_numpy(x).to(dev)
+            m = torch.from_numpy(random_wound(size, rng, damage)).to(dev)
+            x[k] *= (~m).unsqueeze(-1).to(x.dtype)
+        s = x
         n = int(rng.integers(cfg.steps[0], cfg.steps[1] + 1))
         for _ in range(n):
             mask = torch.rand(s.shape[:3], generator=gen, device=dev) < arch.fire_rate
@@ -188,20 +207,126 @@ def train(slug, entry, cfg, run_dir, log=print):
                 p.grad /= p.grad.norm() + cfg.grad_eps
         opt.step()
         sched.step()
-        pool[idx] = s.detach().cpu().numpy()
+        pool[idx] = s.detach()
         losses.append(loss.item())
         if it % cfg.log_every == 0 or it == cfg.iters:
             recent = float(np.mean(losses[-cfg.log_every :]))
             log(f"{it:6d}  loss {recent:.5f}  {time.time() - t0:7.1f}s")
         if it % cfg.save_every == 0 or it == cfg.iters:
-            log(
-                f"        seeds that grow: {seed_check(model, seed, cfg, gen, dev)}/{cfg.check_seeds}"
-            )
+            grown = seed_check(model, seed_np, cfg, gen, dev)
+            log(f"        seeds that grow: {grown}/{cfg.check_seeds}")
             save_weights(run_dir / "weights.npz", model.weights(), arch, **meta, iters=it)
             (run_dir / "loss.csv").write_text(
                 "iter,loss\n" + "".join(f"{i + 1},{v:.6g}\n" for i, v in enumerate(losses))
             )
+    seconds = time.time() - t0
+    log(f"trained in {seconds:.0f}s, {1000 * seconds / cfg.iters:.0f}s per 1k steps")
+    report = evaluate(model, seed_np, ink, alive, cfg, np.random.default_rng(cfg.seed + 1), dev)
+    report["train_seconds"] = seconds
+    (run_dir / "eval.json").write_text(json.dumps(report, indent=2))
+    plot_eval(report, run_dir / "eval.png", title=slug)
+    log(eval_summary(report))
     return model.weights(), losses
+
+
+@torch.no_grad()
+def evaluate(model, seed, ink, alive, cfg, rng, dev):
+    """The measures of a run, on cfg.eval_seeds seeds at once: grow
+    cfg.eval_grow steps, cut half the form (a half-plane through the middle at
+    a random angle), then run cfg.eval_after more steps. Error against the
+    target every cfg.eval_every steps: how fast it regrows, and whether it
+    stays (or explodes, or fades) for long after."""
+    arch, n = model.arch, cfg.eval_seeds
+    gen = torch.Generator(device=dev).manual_seed(int(rng.integers(2**31)))
+    target = torch.from_numpy(np.stack([ink, alive], -1)).to(dev)
+    size = seed.shape[0]
+
+    def err(s):
+        return ((s[..., [INK, ALIVE]] - target) ** 2).mean((1, 2, 3)).cpu().numpy()
+
+    def alive_n(s):
+        return (s[..., ALIVE] > arch.alive_threshold).sum((1, 2)).cpu().numpy()
+
+    def run(s, steps):
+        for _ in range(steps):
+            s = model(s, torch.rand(s.shape[:3], generator=gen, device=dev) < arch.fire_rate)
+        return s
+
+    s = run(torch.from_numpy(seed).to(dev).repeat(n, 1, 1, 1), cfg.eval_grow)
+    grown, grown_alive = err(s), alive_n(s)
+    angles = rng.uniform(0, 360, n)
+    cuts = np.stack([wound(size, "half", angle=a) for a in angles])
+    s = s * torch.from_numpy(~cuts).to(dev).unsqueeze(-1).to(s.dtype)
+    steps, curve, alive_curve = [0], [err(s)], [alive_n(s)]
+    for t in range(cfg.eval_every, cfg.eval_after + 1, cfg.eval_every):
+        s = run(s, cfg.eval_every)
+        steps.append(t)
+        curve.append(err(s))
+        alive_curve.append(alive_n(s))
+    curve, alive_curve = np.stack(curve, 1), np.stack(alive_curve, 1)  # (seeds, times)
+    return {
+        "seeds": n,
+        "grow": cfg.eval_grow,
+        "angles": angles.round(1).tolist(),
+        "grown_error": grown.tolist(),
+        "grown_alive": grown_alive.tolist(),
+        "seeds_grown": int((grown_alive > 9).sum()),
+        "after_cut": steps,
+        "error": curve.tolist(),
+        "alive": alive_curve.tolist(),
+        "median_error": np.median(curve, 0).tolist(),
+    }
+
+
+def eval_summary(r):
+    """One line of numbers for the log."""
+    med = dict(zip(r["after_cut"], r["median_error"], strict=True))
+    pick = [t for t in (0, 20, 50, 100, 200, 500, 1000, 2000) if t in med]
+    return (
+        f"seeds grown {r['seeds_grown']}/{r['seeds']}, grown error median "
+        f"{np.median(r['grown_error']):.4f}; after the 50% cut, median error at "
+        + ", ".join(f"+{t}: {med[t]:.4f}" for t in pick)
+    )
+
+
+def plot_eval(r, path, title="", ceiling=0.5):
+    """Error against the target after the 50% cut, every seed thin and the
+    median thick, ink on paper."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import font_manager
+
+    from ki import FONTS, PAPER
+
+    for f in FONTS.glob("*.ttf"):
+        font_manager.fontManager.addfont(str(f))
+    plt.rcParams.update({"font.family": "IBM Plex Mono", "font.size": 9})
+    t = np.array(r["after_cut"])
+    e = np.array(r["error"])
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), facecolor=PAPER["bg"])
+    for ax, xmax in zip(axes, (min(300, t[-1]), t[-1]), strict=True):
+        ax.set_facecolor(PAPER["bg"])
+        keep = t <= xmax
+        for row in e:
+            ax.plot(t[keep], row[keep], color=PAPER["ink"], lw=0.6, alpha=0.35)
+        ax.plot(t[keep], np.median(e, 0)[keep], color=PAPER["ink"], lw=1.8)
+        ax.set_xlabel("steps after the 50% cut")
+        # an exploding run would flatten the rest: errors above `ceiling` are cut
+        ax.set_ylim(0, min(max(0.05, float(np.nanmax(e)) * 1.05), ceiling))
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(PAPER["ink"])
+        ax.tick_params(colors=PAPER["ink"])
+        ax.xaxis.label.set_color(PAPER["ink"])
+    axes[0].set_ylabel("error vs target", color=PAPER["ink"])
+    axes[0].set_title(f"{title}: regrowth", color=PAPER["ink"], loc="left")
+    axes[1].set_title("and long after", color=PAPER["ink"], loc="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150, facecolor=PAPER["bg"])
+    plt.close(fig)
 
 
 def main(argv=None):
@@ -213,14 +338,11 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--name", default=None, help="run folder name (default piece-profile)")
     args = ap.parse_args(argv)
-    knobs = {"iters": args.steps, "seed": args.seed}
-    cfg = resolve(
-        Train, PROFILES[args.profile], **{k: v for k, v in knobs.items() if v is not None}
-    )
-    cfg = replace(cfg, save_every=min(cfg.save_every, cfg.iters))
+    entry = pieces[args.piece]
+    cfg = train_config(entry, args.profile, iters=args.steps, seed=args.seed)
     run_dir = OUT / "runs" / (args.name or f"{args.piece}-{args.profile}")
     print(f"{args.piece} -> {run_dir}")
-    train(args.piece, pieces[args.piece], cfg, run_dir)
+    train(args.piece, entry, cfg, run_dir, log=lambda m: print(m, flush=True))
 
 
 if __name__ == "__main__":
