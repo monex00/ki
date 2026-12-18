@@ -1,0 +1,66 @@
+# The pieces. One [[piece]] each: a target (or two), a signal rule, a damage
+# script and a look: one engine, many pieces. The Christmas entries are
+# placeholders for now.
+#
+# target   : name of a target in targets/ (drawn by us), or text for a word
+# target_b : the form it regrows as after a cut (signal = "transform")
+# signal   : "none" (plain regrowth), "transform", "memory", "repeat", "prune"
+# palette  : "paper" or "night"
+# status   : "candidate" until the author picks it, "test" for engine checks
+# grid     : grid side in cells (default Target.size)
+# [piece.arch], [piece.target_opts], [piece.damage], [piece.script], [piece.look]
+#          : overrides of the Arch, Target, Damage, Script, Look defaults
+
+[[piece]]
+slug = "disc"
+title = "Disc"
+target = "disc"
+signal = "none"
+palette = "paper"
+status = "test"
+grid = 32
+# a smoke run: the smallest form that has to regrow
+
+[[piece]]
+slug = "snowflake"
+title = "Snowflake"
+target = "snowflake"
+signal = "none"
+palette = "night"
+status = "candidate"
+# to try: the isotropic perception against the plain one
+
+[[piece]]
+slug = "fir"
+title = "Fir"
+target = "fir"
+signal = "none"
+palette = "paper"
+status = "candidate"
+
+[[piece]]
+slug = "snowflake-star"
+title = "Snowflake to star"
+target = "snowflake"
+target_b = "star"
+signal = "transform"
+palette = "night"
+status = "candidate"
+
+[[piece]]
+slug = "fir-lights"
+title = "Fir with lights"
+target = "fir-bare"
+target_b = "fir-lights"
+signal = "transform"
+palette = "night"
+status = "candidate"
+
+[[piece]]
+slug = "silent-listen"
+title = "Silent, listen"
+target = "text:SILENT"
+target_b = "text:LISTEN"
+signal = "transform"
+palette = "paper"
+status = "candidate"

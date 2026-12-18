@@ -1,0 +1,8 @@
+out/
+__pycache__/
+.venv/
+__marimo__/
+.pytest_cache/
+.ruff_cache/
+*.mp4
+*.pt
