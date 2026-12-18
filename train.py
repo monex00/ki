@@ -9,7 +9,8 @@ the loop, and the .npz export the numpy model reads.
 Growing NCA (Mordvintsev et al. 2020): grow from the seed for 64-96 random
 steps, L2 on ink and alive against the target; a pool of states persists so
 the form learns to stay; the best states of each batch are wounded so it
-learns to regrow.
+learns to regrow. With a "memory" signal (Kintsugi) every pooled state also
+carries where its memory channel should be: the wounds it has had so far.
 """
 
 import argparse
@@ -26,13 +27,18 @@ from ki import (
     ALIVE,
     INK,
     LAPLACIAN,
+    MEMORY,
     OUT,
     SOBEL_X,
     SOBEL_Y,
+    Signal,
+    cut,
     init_weights,
     load_pieces,
     make_target,
+    memory_target,
     piece_params,
+    piece_signal,
     random_wound,
     resolve,
     save_weights,
@@ -149,6 +155,10 @@ def train(slug, entry, cfg, run_dir, log=print):
     end, eval.json and eval.png (regrowth after a 50% cut, long-run
     stability) to run_dir."""
     arch, tgt_cfg, damage, _, _ = piece_params(entry)
+    signal = piece_signal(entry)
+    remembers = signal.kind == "memory"
+    if remembers and arch.signal < 2:
+        raise ValueError("a memory signal needs arch.signal >= 2 (memory, trigger)")
     ink, alive = make_target(entry["target"], tgt_cfg)
     size = tgt_cfg.size
     dev = torch.device(cfg.device)
@@ -164,6 +174,8 @@ def train(slug, entry, cfg, run_dir, log=print):
     seed_np = seed_state(size, arch)
     seed = torch.from_numpy(seed_np).to(dev)
     pool = seed.repeat(cfg.pool, 1, 1, 1)  # on the device: no copies per step
+    # where each pooled state's memory channel should be (zero: never cut)
+    pool_mem = torch.zeros(cfg.pool, size, size, device=dev)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     params = {
@@ -172,34 +184,47 @@ def train(slug, entry, cfg, run_dir, log=print):
         "arch": asdict(arch),
         "target": asdict(tgt_cfg),
         "damage": asdict(damage),
+        "signal": asdict(signal),
         "train": asdict(cfg),
         "device": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
         "torch": torch.__version__,
     }
     (run_dir / "params.json").write_text(json.dumps(params, indent=2))
-    meta = {"piece": slug, "target": asdict(tgt_cfg), "train": asdict(cfg)}
+    meta = {
+        "piece": slug,
+        "target": asdict(tgt_cfg),
+        "signal": asdict(signal),
+        "train": asdict(cfg),
+    }
     losses = []
     t0 = time.time()
 
-    def per_sample(x):
-        return ((x[..., [INK, ALIVE]] - target) ** 2).mean((1, 2, 3))
+    def per_sample(x, mem):
+        e = ((x[..., [INK, ALIVE]] - target) ** 2).mean((1, 2, 3))
+        if remembers:
+            e = e + signal.weight * ((x[..., MEMORY] - mem) ** 2).mean((1, 2))
+        return e
 
     for it in range(1, cfg.iters + 1):
         idx = torch.from_numpy(rng.choice(cfg.pool, cfg.batch, replace=False)).to(dev)
-        x = pool[idx].clone()
+        x, mem = pool[idx].clone(), pool_mem[idx].clone()
         with torch.no_grad():
-            order = torch.argsort(per_sample(x), descending=True).cpu().numpy()
-        x[order[0]] = seed  # the worst one starts over
+            order = torch.argsort(per_sample(x, mem), descending=True).cpu().numpy()
+        x[order[0]], mem[order[0]] = seed, 0  # the worst one starts over
         hurt = order[len(order) - cfg.damage_n :] if it > cfg.damage_after else []
-        for k in hurt:  # the best ones get hurt
-            m = torch.from_numpy(random_wound(size, rng, damage)).to(dev)
-            x[k] *= (~m).unsqueeze(-1).to(x.dtype)
+        for k in hurt:  # the best ones get hurt: the cut itself is ki.cut, in numpy
+            m = random_wound(size, rng, damage)
+            hurt_k = cut(x[k].cpu().numpy(), m, arch, signal)
+            x[k] = torch.from_numpy(hurt_k).to(dev)
+            if remembers:
+                before = mem[k].cpu().numpy()
+                mem[k] = torch.from_numpy(memory_target(before, m, alive, signal)).to(dev)
         s = x
         n = int(rng.integers(cfg.steps[0], cfg.steps[1] + 1))
         for _ in range(n):
             mask = torch.rand(s.shape[:3], generator=gen, device=dev) < arch.fire_rate
             s = model(s, mask)
-        loss = per_sample(s).mean()
+        loss = per_sample(s, mem).mean()
         opt.zero_grad()
         loss.backward()
         with torch.no_grad():
@@ -207,7 +232,7 @@ def train(slug, entry, cfg, run_dir, log=print):
                 p.grad /= p.grad.norm() + cfg.grad_eps
         opt.step()
         sched.step()
-        pool[idx] = s.detach()
+        pool[idx], pool_mem[idx] = s.detach(), mem
         losses.append(loss.item())
         if it % cfg.log_every == 0 or it == cfg.iters:
             recent = float(np.mean(losses[-cfg.log_every :]))
@@ -221,7 +246,10 @@ def train(slug, entry, cfg, run_dir, log=print):
             )
     seconds = time.time() - t0
     log(f"trained in {seconds:.0f}s, {1000 * seconds / cfg.iters:.0f}s per 1k steps")
-    report = evaluate(model, seed_np, ink, alive, cfg, np.random.default_rng(cfg.seed + 1), dev)
+    report = evaluate(
+        model, seed_np, ink, alive, cfg, np.random.default_rng(cfg.seed + 1), dev,
+        damage=damage if remembers else None, signal=signal,
+    )  # fmt: skip
     report["train_seconds"] = seconds
     (run_dir / "eval.json").write_text(json.dumps(report, indent=2))
     plot_eval(report, run_dir / "eval.png", title=slug)
@@ -230,12 +258,14 @@ def train(slug, entry, cfg, run_dir, log=print):
 
 
 @torch.no_grad()
-def evaluate(model, seed, ink, alive, cfg, rng, dev):
+def evaluate(model, seed, ink, alive, cfg, rng, dev, damage=None, signal=None):
     """The measures of a run, on cfg.eval_seeds seeds at once: grow
     cfg.eval_grow steps, cut half the form (a half-plane through the middle at
     a random angle), then run cfg.eval_after more steps. Error against the
     target every cfg.eval_every steps: how fast it regrows, and whether it
-    stays (or explodes, or fades) for long after."""
+    stays (or explodes, or fades) for long after. With `damage` (memory
+    pieces), one wound of the training kind each instead, through `signal`,
+    and the memory channel's error against the wound too."""
     arch, n = model.arch, cfg.eval_seeds
     gen = torch.Generator(device=dev).manual_seed(int(rng.integers(2**31)))
     target = torch.from_numpy(np.stack([ink, alive], -1)).to(dev)
@@ -255,16 +285,34 @@ def evaluate(model, seed, ink, alive, cfg, rng, dev):
     s = run(torch.from_numpy(seed).to(dev).repeat(n, 1, 1, 1), cfg.eval_grow)
     grown, grown_alive = err(s), alive_n(s)
     angles = rng.uniform(0, 360, n)
-    cuts = np.stack([wound(size, "half", angle=a) for a in angles])
-    s = s * torch.from_numpy(~cuts).to(dev).unsqueeze(-1).to(s.dtype)
+    if damage is None:
+        cuts = np.stack([wound(size, "half", angle=a) for a in angles])
+    else:
+        cuts = np.stack([random_wound(size, rng, damage) for _ in range(n)])
+    hurt = np.stack([cut(x, m, arch, signal) for x, m in zip(s.cpu().numpy(), cuts, strict=True)])
+    s = torch.from_numpy(hurt).to(dev)
+    mem_t = torch.from_numpy(
+        np.stack([memory_target(np.zeros_like(alive), m, alive, signal or Signal()) for m in cuts])
+    ).to(dev)
+
+    def mem_err(s):
+        return ((s[..., MEMORY] - mem_t) ** 2).mean((1, 2)).cpu().numpy()
+
+    remembers = signal is not None and signal.kind == "memory"
     steps, curve, alive_curve = [0], [err(s)], [alive_n(s)]
+    mem_curve = [mem_err(s)] if remembers else []
     for t in range(cfg.eval_every, cfg.eval_after + 1, cfg.eval_every):
         s = run(s, cfg.eval_every)
         steps.append(t)
         curve.append(err(s))
         alive_curve.append(alive_n(s))
+        if remembers:
+            mem_curve.append(mem_err(s))
     curve, alive_curve = np.stack(curve, 1), np.stack(alive_curve, 1)  # (seeds, times)
-    return {
+    extra = {}
+    if remembers:
+        extra = {"memory_median_error": np.median(np.stack(mem_curve, 1), 0).tolist()}
+    return extra | {
         "seeds": n,
         "grow": cfg.eval_grow,
         "angles": angles.round(1).tolist(),
@@ -282,11 +330,15 @@ def eval_summary(r):
     """One line of numbers for the log."""
     med = dict(zip(r["after_cut"], r["median_error"], strict=True))
     pick = [t for t in (0, 20, 50, 100, 200, 500, 1000, 2000) if t in med]
-    return (
+    line = (
         f"seeds grown {r['seeds_grown']}/{r['seeds']}, grown error median "
-        f"{np.median(r['grown_error']):.4f}; after the 50% cut, median error at "
+        f"{np.median(r['grown_error']):.4f}; after the cut, median error at "
         + ", ".join(f"+{t}: {med[t]:.4f}" for t in pick)
     )
+    if "memory_median_error" in r:
+        mem = dict(zip(r["after_cut"], r["memory_median_error"], strict=True))
+        line += "; memory error at " + ", ".join(f"+{t}: {mem[t]:.4f}" for t in pick)
+    return line
 
 
 def plot_eval(r, path, title="", ceiling=0.5):

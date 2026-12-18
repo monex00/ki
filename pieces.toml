@@ -33,7 +33,7 @@ grid = 96
 # to try: the isotropic perception against the plain one (needs a
 # rotation-invariant loss to mean anything)
 train = { eval_grow = 300 }
-script = { grow = 300, regrow = 300 }
+script = { grow = 300, regrow = 300, angle = -90, wiggle = 0.025 }  # the lower half falls away, cut by hand
 
 [[piece]]
 slug = "fir"
@@ -44,7 +44,22 @@ palette = "paper"
 status = "candidate"
 grid = 96
 train = { eval_grow = 300 }
-script = { grow = 300, regrow = 300 }
+script = { grow = 300, regrow = 300, wiggle = 0.025 }  # angle 0: the right half goes, cut by hand
+
+[[piece]]
+slug = "kintsugi"
+title = "Kintsugi"
+target = "bowl"
+signal = "memory"
+palette = "paper"
+status = "candidate"
+grid = 96
+# memory and trigger channels; branching cracks by hand, some plain ones,
+# small chips: the gold remembers them all
+arch = { signal = 2 }
+damage = { kinds = ["crack", "crack", "line", "disc"], width = [0.025, 0.045], radius = [0.04, 0.1], wiggle = 0.03 }
+train = { eval_grow = 300, damage_after = 300 }
+script = { grow = 300, cut = "crack", angle = 70, width = 0.035, wiggle = 0.03, regrow = 300 }
 
 [[piece]]
 slug = "snowflake-star"
@@ -72,3 +87,13 @@ target_b = "text:LISTEN"
 signal = "transform"
 palette = "paper"
 status = "candidate"
+
+
+# Reels: pieces one after the other, joined by a circle (render.py --format
+# reel). runs: the training run whose weights each piece uses (out/runs).
+# reel: overrides of the Reel defaults.
+
+[[reel]]
+slug = "christmas"
+pieces = ["snowflake", "fir"]
+runs = ["snowflake-sobel-8000-s0-aede98c", "fir-sobel-8000-s0-aede98c"]

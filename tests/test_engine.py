@@ -11,12 +11,15 @@ import torch
 from ki import (
     ALIVE,
     INK,
+    TRIGGER,
     Arch,
     Damage,
     Script,
+    Signal,
     cut,
     init_weights,
     load_weights,
+    memory_target,
     perceive,
     random_weights,
     random_wound,
@@ -158,3 +161,58 @@ def test_training_runs_and_exports(tmp_path):
     assert losses == losses_again
     for k in w:
         np.testing.assert_array_equal(w[k], w_again[k])
+
+
+def test_memory_cut_triggers_the_edge_and_targets_the_wound():
+    arch = Arch(signal=2)
+    sig = Signal(kind="memory", reach=2)
+    s = np.zeros((20, 20, arch.channels), np.float32)
+    s[4:16, 4:16, ALIVE] = 1.0
+    m = np.zeros((20, 20), bool)
+    m[4:16, 9:11] = True  # a crack through the middle
+    out = cut(s, m, arch, sig)
+    assert out[m].sum() == 0  # the wound is empty
+    trig = out[..., TRIGGER] > 0
+    assert trig[4:16, 7:9].all() and trig[4:16, 11:13].all()  # both edges, 2 cells deep
+    assert not trig[4:16, 4:7].any()  # not further
+    assert not trig[0:4].any()  # never outside the form
+    np.testing.assert_array_equal(cut(s, m), cut(s, m, arch, Signal()))  # no signal: plain
+    alive = np.zeros((20, 20), np.float32)
+    alive[4:16, 4:16] = 1
+    mem = memory_target(np.zeros((20, 20), np.float32), m, alive, sig)
+    assert mem.max() == 1 and mem[10, 10] > 0.9 and mem[10, 5] < 0.05
+    assert mem[0:4].max() == 0  # only where the form is
+    more = memory_target(mem, np.roll(m, 3, axis=0), alive, sig)
+    assert (more >= mem).all()  # memory only adds up
+
+
+def test_memory_training_runs(tmp_path):
+    entry = {
+        "slug": "k", "target": "bowl", "grid": 16, "signal": "memory",
+        "arch": {"hidden": 32, "signal": 2},
+        "damage": {"kinds": ["line"], "width": [0.1, 0.15], "wiggle": 0.03},
+    }  # fmt: skip
+    cfg = Train(
+        iters=4, batch=4, pool=8, steps=(4, 6), save_every=4, threads=2, damage_after=1,
+        eval_seeds=2, eval_grow=5, eval_after=20, eval_every=5,
+    )  # fmt: skip
+    _, losses = train("k", entry, cfg, tmp_path / "k", log=lambda *_: None)
+    assert all(np.isfinite(losses))
+    ev = json.loads((tmp_path / "k" / "eval.json").read_text())
+    assert len(ev["memory_median_error"]) == len(ev["after_cut"])
+    _, _, meta = load_weights(tmp_path / "k" / "weights.npz")
+    assert meta["signal"]["kind"] == "memory"
+
+
+def test_crack_branches_off_its_line():
+    line = wound(64, "line", center=(0.5, 0.5), angle=70, width=0.04, wiggle=0.03, hand=5)
+    crack = wound(64, "crack", center=(0.5, 0.5), angle=70, width=0.04, wiggle=0.03, hand=5)
+    assert (crack >= line).all() and crack.sum() > line.sum()  # the line, and more
+    assert crack.mean() < 0.15  # still a crack, not a chunk
+    again = wound(64, "crack", center=(0.5, 0.5), angle=70, width=0.04, wiggle=0.03, hand=5)
+    np.testing.assert_array_equal(crack, again)
+    other = wound(64, "crack", center=(0.5, 0.5), angle=70, width=0.04, wiggle=0.03, hand=6)
+    assert (other != crack).any()
+    rng = np.random.default_rng(0)
+    d = Damage(kinds=("crack",), width=(0.03, 0.04), wiggle=0.03)
+    assert all(random_wound(48, rng, d).any() for _ in range(5))

@@ -27,7 +27,7 @@ with app.setup:
 
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont
-    from scipy.ndimage import map_coordinates
+    from scipy.ndimage import gaussian_filter, map_coordinates
 
     ROOT = Path(__file__).parent
     PIECES = ROOT / "pieces.toml"
@@ -38,8 +38,8 @@ with app.setup:
     # Two palettes, strictly MONOCHROME. Tone comes from the density of the
     # dots, never from a colormap. One accent only when it means something
     # (the gold of a wound's memory), set per piece.
-    PAPER = {"bg": "#f4f0e8", "ink": "#383b3e"}
-    NIGHT = {"bg": "#1d252b", "ink": "#fbfcfc"}
+    PAPER = {"bg": "#f4f0e8", "ink": "#383b3e", "accent": "#c39a3e"}
+    NIGHT = {"bg": "#1d252b", "ink": "#fbfcfc", "accent": "#d8ae4f"}
     PALETTES = {"paper": PAPER, "night": NIGHT}
     SIGNATURE = "monex00, 2026"
 
@@ -47,6 +47,9 @@ with app.setup:
     # it is alive, then the signal channels (Arch.signal of them), then hidden
     # channels only the rule reads.
     INK, ALIVE = 0, 1
+    # with Signal "memory" (Arch.signal >= 2): the memory of a wound, drawn in
+    # the accent colour, and the trigger a cut switches on at its edge
+    MEMORY, TRIGGER = 2, 3
 
     # The 3x3 filters every cell sees its neighbourhood through. Applied as
     # cross-correlation (torch's conv2d), rows are y going down.
@@ -94,6 +97,21 @@ class Damage:
     radius: tuple = (0.05, 0.2)  # disc radius, fraction of the side (as the original)
     width: tuple = (0.04, 0.1)  # a line cut's width, fraction of the side
     spread: float = 0.25  # wound centres within this distance of the middle, fraction
+    wiggle: float = 0.0  # line and half cuts by hand: how far they stray, fraction of the side
+
+
+@app.class_definition
+@dataclass(frozen=True)
+class Signal:
+    """What a cut does besides removing cells. "none": plain regrowth.
+    "memory" (Kintsugi): the cut switches on a trigger channel in the living
+    cells at its edge; the rule learns to regrow the form and to leave the
+    memory channel at 1 where the wound was, for good."""
+
+    kind: str = "none"  # "none" or "memory"
+    reach: int = 2  # the trigger: living cells within this many cells of the wound
+    band: float = 1.0  # the memory's target: the wound, softened by this many cells
+    weight: float = 1.0  # weight of the memory in the loss, against ink and alive
 
 
 @app.class_definition
@@ -107,7 +125,8 @@ class Script:
     radius: float = 0.25  # disc cut, fraction of the side
     width: float = 0.1  # line cut, fraction of the side
     regrow: int = 160  # steps after the cut
-    seed: int = 0  # the random updates of the cells
+    seed: int = 0  # the random updates of the cells, and the hand of the cut
+    wiggle: float = 0.0  # a cut by hand: how far it strays from straight, fraction of the side
 
 
 @app.class_definition
@@ -126,6 +145,10 @@ class Look:
     signature_margin: float = 0.03  # from the bottom right corner, fraction of the width
     label_size: float = 0.05  # contact-sheet labels, fraction of a tile
     label_band: float = 0.1  # the strip above each tile that holds its label
+    wobble: float = 0.0  # dots drift around their place by this much, in pitches (0: still)
+    wobble_hz: float = 0.4  # how fast, on average; every dot has its own pace and phase
+    wobble_period: float = 0.0  # seconds after which every dot is back (0: no period)
+    accent_edge: tuple = (0.35, 0.6)  # memory -> accent: none below, full above (a crisp seam)
 
 
 @app.function
@@ -145,6 +168,12 @@ def load_pieces(path=PIECES):
     """pieces.toml -> {slug: entry}."""
     with open(path, "rb") as f:
         return {p["slug"]: p for p in tomllib.load(f)["piece"]}
+
+
+@app.function
+def piece_signal(entry):
+    """A piece's Signal: its `signal` kind and [piece.signal_opts] table."""
+    return resolve(Signal, entry.get("signal_opts"), kind=entry.get("signal", "none"))
 
 
 @app.function
@@ -275,6 +304,57 @@ def draw_fir(t):
 
 
 @app.function
+def draw_bowl(t):
+    """A tea bowl seen from the side, a little from above, lit from the upper
+    left: the outside lighter on the left with a soft glint, darker round to
+    the right; inside, the wall facing the light is the lighter one; the lip
+    catches the light on the left; a foot ring underneath."""
+    n = t.size * t.supersample
+    c, R = drawing_box(t)
+    rx, ry = 0.98 * R, 0.24 * R  # the rim
+    rim_y = c - 0.42 * R
+    depth = 0.92 * R  # rim to the bottom of the body
+    lip = 0.06 * R
+
+    def mask(draw):
+        img = Image.new("L", (n, n), 0)
+        draw(ImageDraw.Draw(img))
+        return np.asarray(img, np.float32) / 255
+
+    body = mask(lambda d: d.polygon(
+        [(c + rx * math.cos(a), rim_y + depth * math.sin(a)) for a in np.linspace(0, math.pi, 96)],
+        fill=255))  # fmt: skip
+    foot_w, foot_h = 0.34 * R, 0.13 * R
+    foot = mask(lambda d: d.rectangle(
+        [c - foot_w, rim_y + depth - 0.04 * R, c + foot_w, rim_y + depth + foot_h], fill=255))  # fmt: skip
+    rim = mask(lambda d: d.ellipse([c - rx, rim_y - ry, c + rx, rim_y + ry], fill=255))
+    inner = mask(lambda d: d.ellipse(
+        [c - rx + lip, rim_y - ry + 0.6 * lip, c + rx - lip, rim_y + ry - 0.4 * lip], fill=255))  # fmt: skip
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    xn = (xx - c) / rx  # -1 at the left of the rim, 1 at the right
+    yn = np.clip((yy - rim_y) / depth, 0, 1)  # 0 at the rim, 1 at the bottom
+    lit = (xn + 1) / 2  # 0 facing the light, 1 away from it
+
+    def glint(x0, w):
+        return np.exp(-(((xn - x0) / w) ** 2))
+
+    outside = np.clip(0.5 + 0.38 * lit + 0.08 * yn - 0.22 * glint(-0.5, 0.16), 0.2, 0.95)
+    foot_ink = np.clip(0.72 + 0.22 * lit, 0, 0.95)
+    lip_ink = np.clip(0.93 - 0.3 * glint(-0.45, 0.2), 0.5, 0.95)
+    inside = np.clip(0.1 + 0.3 * (1 - lit), 0.08, 0.42)
+    ink = np.maximum(body, foot) * np.where(foot > body, foot_ink, outside)
+    ink = np.where(rim > 0, lip_ink, ink)
+    ink = np.where(inner > 0, inside, ink)
+    alive = np.maximum.reduce([body, foot, rim])
+
+    def grid(a):
+        img = Image.fromarray(np.round(255 * np.clip(a, 0, 1)).astype(np.uint8), "L")
+        return coverage_at_grid(img, t)
+
+    return grid(ink * alive), grid(alive)
+
+
+@app.function
 def draw_text(word, t):
     """A word in Instrument Serif, as large as the box allows."""
     font_path = FONTS / "InstrumentSerif-Regular.ttf"
@@ -314,7 +394,13 @@ def make_target(name, t=None):
     "disc", "snowflake", "fir", "star": drawn here. "text:WORD": a word.
     "image:file.png": a file in targets/."""
     t = t or Target()
-    drawn = {"disc": draw_disc, "snowflake": draw_snowflake, "fir": draw_fir, "star": draw_star}
+    drawn = {
+        "disc": draw_disc,
+        "snowflake": draw_snowflake,
+        "fir": draw_fir,
+        "star": draw_star,
+        "bowl": draw_bowl,
+    }
     if name in drawn:
         return drawn[name](t)
     if name.startswith("text:"):
@@ -449,12 +535,27 @@ def load_weights(path):
 
 
 @app.function
-def wound(size, kind, rng=None, damage=None, *, center=None, angle=None, radius=None, width=None):
+def wound(
+    size,
+    kind,
+    rng=None,
+    damage=None,
+    *,
+    center=None,
+    angle=None,
+    radius=None,
+    width=None,
+    wiggle=0.0,
+    hand=0,
+):
     """Boolean (size, size) mask of the cells a cut removes.
 
     kind "disc": a round hole. "line": a straight cut of some width. "half":
     the half-plane the angle points to (through the centre by default).
-    Unset geometry is drawn from `rng` within `damage`'s ranges."""
+    "crack": a line with one or two thinner branches off it, as a cracked
+    bowl has (their places and turns picked by `hand`). Unset geometry is
+    drawn from `rng` within `damage`'s ranges. With `wiggle`, line, crack and
+    half cuts follow hand_offset (seed `hand`), as if drawn by hand."""
     d = damage or Damage()
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) + 0.5
     if center is None:
@@ -467,37 +568,113 @@ def wound(size, kind, rng=None, damage=None, *, center=None, angle=None, radius=
         r = (radius if radius is not None else rng.uniform(*d.radius)) * size
         return (xx - cx) ** 2 + (yy - cy) ** 2 < r * r
     a = math.radians(angle if angle is not None else rng.uniform(0, 360))
-    # signed distance along the direction the angle points to (y up on screen)
+    # signed distance along the direction the angle points to (y up on screen),
+    # from the cut's path: straight, or by hand
     along = (xx - cx) * math.cos(a) - (yy - cy) * math.sin(a)
+    tangent = (xx - cx) * math.sin(a) + (yy - cy) * math.cos(a)
+    if wiggle:
+        along = along - hand_offset(tangent / size, wiggle, hand) * size
     if kind == "half":
         return along > 0
-    if kind == "line":
-        wdt = (width if width is not None else rng.uniform(*d.width)) * size
-        return np.abs(along) < wdt / 2
-    raise ValueError(f"unknown damage {kind!r}")
+    if kind not in ("line", "crack"):
+        raise ValueError(f"unknown damage {kind!r}")
+    wdt = (width if width is not None else rng.uniform(*d.width)) * size
+    m = np.abs(along) < wdt / 2
+    if kind == "crack":
+        m |= crack_branches(size, (cx, cy), a, wdt, wiggle, hand, xx, yy)
+    return m
 
 
 @app.function
-def cut(s, mask):
-    """Every channel of the cells under the mask set to zero."""
-    return s * (~mask)[..., None].astype(np.float32)
+def crack_branches(size, centre, a, wdt, wiggle, hand, xx, yy):
+    """The branches of a crack: one or two, each leaving the main crack at
+    a point picked by `hand`, turning 25-50 degrees off it, 15-30% of the
+    side long, thinner than the main crack and tapering to nothing."""
+    r = np.random.default_rng(hand + 1)
+    normal = np.array([math.cos(a), -math.sin(a)])  # x, y down
+    along = np.array([math.sin(a), math.cos(a)])
+    m = np.zeros(xx.shape, bool)
+    for k in range(int(r.integers(1, 3))):
+        t0 = r.uniform(-0.3, 0.3)  # where it leaves the main crack, fraction of the side
+        off = float(hand_offset(t0, wiggle, hand)) if wiggle else 0.0
+        start = np.array(centre) + (t0 * along + off * normal) * size
+        turn = math.radians(r.uniform(25, 50)) * r.choice([-1, 1])
+        sign = r.choice([-1, 1])  # which way along the main crack it heads
+        b = sign * (along * math.cos(turn) + normal * math.sin(turn))
+        perp = np.array([-b[1], b[0]])
+        length = r.uniform(0.15, 0.3) * size
+        rx, ry = xx - start[0], yy - start[1]
+        u = rx * b[0] + ry * b[1]  # along the branch, cells
+        v = rx * perp[0] + ry * perp[1]
+        if wiggle:
+            v = v - hand_offset(u / size, 0.7 * wiggle, hand + 2 + k) * size
+        half_w = 0.6 * wdt / 2 * np.clip(1 - u / length, 0, 1)
+        m |= (u >= 0) & (u <= length) & (np.abs(v) < np.maximum(half_w, 0.35))
+    return m
+
+
+@app.function
+def hand_offset(t, wiggle, hand):
+    """How far a cut drawn by hand strays from straight, at `t` along it.
+    Both in fractions of the side, t from the cut's middle. A slight tilt
+    and three slow waves, smaller as they get faster; `hand` picks them."""
+    r = np.random.default_rng(hand)
+    k = np.arange(1, 4)
+    freq = k * r.uniform(0.8, 1.4, 3)  # cycles per side
+    phase = r.uniform(0, 2 * np.pi, 3)
+    t = np.asarray(t, dtype=np.float64)[..., None]
+    waves = (wiggle / k * np.sin(2 * np.pi * freq * t + phase)).sum(-1)
+    return waves + wiggle * r.uniform(-1, 1) * t[..., 0]
+
+
+@app.function
+def cut(s, mask, arch=None, signal=None):
+    """Every channel of the cells under the mask set to zero. With a "memory"
+    signal, the living cells within signal.reach of the wound get their
+    trigger channel switched on: they are told they were cut."""
+    s = s * (~mask)[..., None].astype(np.float32)
+    if signal is None or signal.kind == "none":
+        return s
+    near = mask.astype(np.float32)
+    for _ in range(signal.reach):
+        near = maxpool3(near)
+    edge = (near > 0) & ~mask & (s[..., ALIVE] > arch.alive_threshold)
+    s[..., TRIGGER] = np.maximum(s[..., TRIGGER], edge)
+    return s
+
+
+@app.function
+def memory_target(before, mask, alive, signal):
+    """Where the memory channel should end up after a cut: what it had to
+    remember already, and now the wound too (softened by signal.band), only
+    where the form is."""
+    soft = gaussian_filter(mask.astype(np.float32), signal.band)
+    if soft.max() > 0:
+        soft = soft / soft.max()
+    return np.maximum(before, np.clip(soft, 0, 1) * alive).astype(np.float32)
 
 
 @app.function
 def random_wound(size, rng, damage=None):
-    """One training wound: a kind drawn from damage.kinds, then its geometry."""
+    """One training wound: a kind drawn from damage.kinds, then its geometry
+    (by hand if damage.wiggle)."""
     d = damage or Damage()
-    return wound(size, d.kinds[rng.integers(len(d.kinds))], rng, d)
+    kind = d.kinds[rng.integers(len(d.kinds))]
+    if kind == "crack" or (d.wiggle and kind in ("line", "half")):
+        return wound(size, kind, rng, d, wiggle=d.wiggle, hand=int(rng.integers(2**31)))
+    return wound(size, kind, rng, d)
 
 
 # --- running a piece ------------------------------------------------------------
 
 
 @app.function
-def run_script(w, arch, size, script, keep=None):
+def run_script(w, arch, size, script, keep=None, channel=None, signal=None):
     """Grow from the seed, cut once, regrow. -> {step: state} for the steps in
     `keep` (all if None); the cut happens after step script.grow and the state
-    right after the cut is kept as step grow + 0.5."""
+    right after the cut is kept as step grow + 0.5. With `channel` (one or a
+    tuple), only those channels of each kept state (a long run in little
+    memory). The cut goes through `signal` (see cut)."""
     rng = np.random.default_rng(script.seed)
     s = seed_state(size, arch)
     frames = {}
@@ -506,12 +683,19 @@ def run_script(w, arch, size, script, keep=None):
     def want(t):
         return keep is None or t in keep
 
+    def kept(s):
+        if channel is None:
+            return s
+        return (
+            s[..., list(channel)].copy() if isinstance(channel, tuple) else s[..., channel].copy()
+        )
+
     if want(0):
-        frames[0] = s
+        frames[0] = kept(s)
     for t in range(1, total + 1):
         s = step(s, w, arch, rng)
         if want(t):
-            frames[t] = s
+            frames[t] = kept(s)
         if t == script.grow:
             m = wound(
                 size,
@@ -520,10 +704,12 @@ def run_script(w, arch, size, script, keep=None):
                 angle=script.angle,
                 radius=script.radius,
                 width=script.width,
+                wiggle=script.wiggle,
+                hand=script.seed,
             )
-            s = cut(s, m)
+            s = cut(s, m, arch, signal)
             if want(t + 0.5):
-                frames[t + 0.5] = s
+                frames[t + 0.5] = kept(s)
     return frames
 
 
@@ -531,6 +717,12 @@ def run_script(w, arch, size, script, keep=None):
 def target_error(s, ink, alive):
     """Mean squared error of ink and alive against the target (the training loss)."""
     return float(((s[..., INK] - ink) ** 2 + (s[..., ALIVE] - alive) ** 2).mean() / 2)
+
+
+@app.function
+def memory_error(s, memory):
+    """Mean squared error of the memory channel against where it should be."""
+    return float(((s[..., MEMORY] - memory) ** 2).mean())
 
 
 # --- drawing ---------------------------------------------------------------------
@@ -543,13 +735,15 @@ def hex_rgb(hexcolor):
 
 
 @app.function
-def halftone_coverage(ink, width, height, look=None):
+def halftone_coverage(ink, width, height, look=None, time=0.0):
     """Ink grid (h, w) -> ink coverage (height, width) in 0..1, as dots.
 
     The grid is centred and scaled to cover look.fill of the short side; ink
     is read bicubically at the centre of every dot of a screen turned by
     look.angle, and a dot's radius grows as sqrt(ink), so its area follows
-    the tone. Cells never show: the screen does not know the grid."""
+    the tone. Cells never show: the screen does not know the grid. With
+    look.wobble every dot drifts a little around its place as `time` (s)
+    goes on, each at its own pace: the drawing never stands still."""
     look = look or Look()
     gh, gw = ink.shape
     pitch = look.pitch * width / 1080
@@ -559,33 +753,93 @@ def halftone_coverage(ink, width, height, look=None):
     ca, sa = math.cos(a), math.sin(a)
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32) + 0.5
     xc, yc = xx - width / 2, yy - height / 2
-    # screen coordinates, in pitches; the nearest dot is the rounded one
+    # screen coordinates, in pitches; every pixel looks at its four nearest dots
     u, v = (ca * xc + sa * yc) / pitch, (-sa * xc + ca * yc) / pitch
-    iu, iv = np.round(u), np.round(v)
-    du, dv = (u - iu) * pitch, (v - iv) * pitch
-    dist = np.sqrt(du * du + dv * dv)
-    # the dot's centre in image px, then in grid cells
-    dx, dy = (ca * iu - sa * iv) * pitch + width / 2, (sa * iu + ca * iv) * pitch + height / 2
+    fu, fv = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
+    u0, v0 = fu.min(), fv.min()
+    lu, lv = np.mgrid[u0 : fu.max() + 2, v0 : fv.max() + 2]
+    # every dot's centre in image px, then in grid cells: its tone and radius
+    dx, dy = (ca * lu - sa * lv) * pitch + width / 2, (sa * lu + ca * lv) * pitch + height / 2
     gx, gy = (dx - ox) / scale - 0.5, (dy - oy) / scale - 0.5
     # cubic B-spline without prefilter: smooth, and never overshoots, so empty
     # ground stays empty (the interpolating spline rings over the whole image)
     tone = map_coordinates(
         ink.astype(np.float32), [gy.ravel(), gx.ravel()], order=3, prefilter=False, cval=0.0
     )
-    tone = np.clip(tone.reshape(height, width), 0, 1)
+    tone = np.clip(tone.reshape(lu.shape), 0, 1)
     tone = np.where(tone < look.min_ink, 0, tone) ** look.gamma
     # +0.5 px: a full dot reaches past the corners by the antialiasing ramp
-    r = (look.dot_max * pitch + 0.5) * np.sqrt(tone)
-    # one pixel of antialiasing, faded in for dots smaller than a pixel
-    return np.clip(r - dist + 0.5, 0, 1) * np.clip(2 * r, 0, 1)
+    radius = (look.dot_max * pitch + 0.5) * np.sqrt(tone)
+    off_u, off_v = dot_wobble(lu, lv, look, time)
+    cov = np.zeros((height, width), np.float32)
+    for i in (0, 1):
+        for j in (0, 1):
+            ku, kv = fu + i - u0, fv + j - v0
+            du = (u - (fu + i) - off_u[ku, kv]) * pitch
+            dv = (v - (fv + j) - off_v[ku, kv]) * pitch
+            r = radius[ku, kv]
+            # one pixel of antialiasing, faded in for dots smaller than a pixel
+            c = np.clip(r - np.sqrt(du * du + dv * dv) + 0.5, 0, 1) * np.clip(2 * r, 0, 1)
+            np.maximum(cov, c, out=cov)
+    return cov
 
 
 @app.function
-def paint(coverage, palette):
-    """Coverage -> RGB image, ink on the palette's ground."""
+def dot_wobble(lu, lv, look, time):
+    """Offsets (in pitches) of the dots at screen places (lu, lv) at `time`:
+    two slow sines each, a pace and phases of its own from a hash of its
+    place, so the same dot always moves the same way. With a period, every
+    pace is a whole number of cycles in it, so the motion loops."""
+    if look.wobble <= 0:
+        return np.zeros(lu.shape), np.zeros(lu.shape)
+
+    def h(k):  # a fixed pseudo-random number in [0, 1) per place
+        x = np.sin(lu * (12.9898 + k) + lv * (78.233 + 3 * k)) * 43758.5453
+        return x - np.floor(x)
+
+    out = []
+    for k in (1, 2):
+        hz = look.wobble_hz * (0.6 + 0.8 * h(k))
+        if look.wobble_period > 0:
+            hz = np.maximum(1, np.round(hz * look.wobble_period)) / look.wobble_period
+        out.append(look.wobble * np.sin(2 * np.pi * (hz * time + h(k + 2))))
+    return out[0], out[1]
+
+
+@app.function
+def paint(coverage, palette, accent=None):
+    """Coverage -> RGB image, ink on the palette's ground. `accent` (0..1 per
+    pixel, optional): how far each dot's colour goes to the palette's accent."""
     bg, fg = hex_rgb(palette["bg"]), hex_rgb(palette["ink"])
+    if accent is not None:
+        fg = fg + (hex_rgb(palette["accent"]) - fg) * np.asarray(accent)[..., None]
     rgb = bg + (fg - bg) * coverage[..., None]
     return Image.fromarray(np.round(rgb).astype(np.uint8), "RGB")
+
+
+@app.function
+def accent_of(memory, width, height, look=None):
+    """How much each pixel's dot takes the accent colour: the memory grid at
+    every pixel, through a smoothstep between look.accent_edge, so a seam
+    has an edge and not a glow."""
+    look = look or Look()
+    lo, hi = look.accent_edge
+    u = np.clip((grid_field(memory, width, height, look) - lo) / (hi - lo), 0, 1)
+    return u * u * (3 - 2 * u)
+
+
+@app.function
+def grid_field(a, width, height, look=None):
+    """A grid value (h, w) read at every pixel, placed as halftone_coverage
+    places the grid, smoothly (bilinear), clipped to 0..1."""
+    look = look or Look()
+    gh, gw = a.shape
+    scale = look.fill * min(width, height) / max(gh, gw)
+    ox, oy = (width - gw * scale) / 2, (height - gh * scale) / 2
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32) + 0.5
+    gx, gy = (xx - ox) / scale - 0.5, (yy - oy) / scale - 0.5
+    f = map_coordinates(a.astype(np.float32), [gy.ravel(), gx.ravel()], order=1, cval=0.0)
+    return np.clip(f.reshape(height, width), 0, 1)
 
 
 @app.function
@@ -610,17 +864,22 @@ def sign(img, palette, look=None, text=SIGNATURE):
 
 
 @app.function
-def halftone(ink, width, height, palette=PAPER, look=None, signature=SIGNATURE):
-    """Ink grid -> a finished PIL image: dots, ground, signature."""
+def halftone(ink, width, height, palette=PAPER, look=None, signature=SIGNATURE, memory=None):
+    """Ink grid -> a finished PIL image: dots, ground, signature. With a
+    `memory` grid, the dots where it is on turn to the accent colour."""
     look = look or Look()
-    img = paint(halftone_coverage(ink, width, height, look), palette)
+    gold = None if memory is None else accent_of(memory, width, height, look)
+    img = paint(halftone_coverage(ink, width, height, look), palette, gold)
     return sign(img, palette, look, signature)
 
 
 @app.function
-def contact_sheet(inks, labels, tile, cols, palette=PAPER, look=None, signature=SIGNATURE):
+def contact_sheet(
+    inks, labels, tile, cols, palette=PAPER, look=None, signature=SIGNATURE, memories=None
+):
     """A grid of halftone tiles, each labelled in mono top left. Each tile is a
-    small still: the dot pitch scales with the tile, as the detail does."""
+    small still: the dot pitch scales with the tile, as the detail does.
+    `memories` (optional, one per tile): drawn in the accent colour."""
     look = look or Look()
     rows = math.ceil(len(inks) / cols)
     sheet = Image.new("RGB", (cols * tile, rows * tile), palette["bg"])
@@ -628,9 +887,12 @@ def contact_sheet(inks, labels, tile, cols, palette=PAPER, look=None, signature=
     bg, fg = hex_rgb(palette["bg"]), hex_rgb(palette["ink"])
     col = tuple(int(c) for c in np.round(bg + (fg - bg) * look.signature_alpha))
     band = round(look.label_band * tile)  # the label's strip on top, art below it
-    for k, (ink, label) in enumerate(zip(inks, labels, strict=True)):
+    memories = memories or [None] * len(inks)
+    for k, (ink, label, mem) in enumerate(zip(inks, labels, memories, strict=True)):
         x, y = (k % cols) * tile, (k // cols) * tile
-        sheet.paste(paint(halftone_coverage(ink, tile, tile - band, look), palette), (x, y + band))
+        gold = None if mem is None else accent_of(mem, tile, tile - band, look)
+        art = paint(halftone_coverage(ink, tile, tile - band, look), palette, gold)
+        sheet.paste(art, (x, y + band))
         ImageDraw.Draw(sheet).text(
             (x + tile / 2, y + band * 0.75), label, font=font, fill=col, anchor="ms"
         )

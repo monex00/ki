@@ -19,7 +19,7 @@ from ki import (
 )
 
 
-@pytest.mark.parametrize("name", ["disc", "snowflake", "fir", "star", "text:SILENT"])
+@pytest.mark.parametrize("name", ["disc", "snowflake", "fir", "star", "bowl", "text:SILENT"])
 def test_targets_are_tone_maps(name):
     ink, alive = make_target(name, Target(size=48))
     assert ink.shape == alive.shape == (48, 48)

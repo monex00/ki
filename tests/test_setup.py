@@ -14,5 +14,6 @@ def test_pieces_load_with_required_fields():
         assert (p["signal"] == "transform") == ("target_b" in p), slug
 
 
-def test_palettes_are_two_tones():
-    assert set(PAPER) == set(NIGHT) == {"bg", "ink"}
+def test_palettes_are_two_tones_and_an_accent():
+    # monochrome; the accent is only for a wound's memory (kintsugi gold)
+    assert set(PAPER) == set(NIGHT) == {"bg", "ink", "accent"}
