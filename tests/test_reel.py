@@ -11,12 +11,17 @@ from ki import (
     Arch,
     Look,
     Script,
+    Signal,
+    View,
+    cut_path,
     halftone_coverage,
+    halftone_dots,
+    pull_apart,
     random_weights,
     run_script,
     wound,
 )
-from render import Act, Reel, reel_frame, reel_frames, reel_timeline
+from render import Act, Reel, Story, Tale, reel_frame, reel_frames, reel_timeline, story_beats
 
 TINY = Reel(width=108, height=192, fps=10, seed_hold=0.2, grow=0.4, grown_hold=0.2,
             sweep=0.2, regrow=0.4, regrown_hold=0.2, circle=0.3, drift=0.2)  # fmt: skip
@@ -88,3 +93,55 @@ def test_hand_cut_strays_but_still_halves():
     assert (hand != straight).any()  # not a straight line
     assert abs(hand.mean() - 0.5) < 0.08  # still about half
     np.testing.assert_array_equal(hand, wound(64, "half", angle=0, wiggle=0.03, hand=7))
+
+
+def test_cells_view_draws_one_dot_per_cell():
+    ink = np.zeros((9, 9), np.float32)
+    ink[4, 4] = ink[2, 6] = 1.0
+    look = Look(fill=1.0)
+    view = View(cells=1.0, focus=(4.5, 4.5))
+    cov, (f,) = halftone_dots(ink, 180, 180, look, fields=(ink,), view=view)
+    area = np.pi * (look.cell_dot * 20 + 0.5) ** 2  # 20 px per cell
+    assert abs(cov.sum() - 2 * area) < 0.05 * 2 * area
+    assert cov[90, 90] == 1 and cov[50, 130] == 1 and cov[90, 130] == 0
+    assert (f[cov > 0.5] == 1).all()  # a dot has its own cell's value all over
+    alone, _ = halftone_dots(ink, 180, 180, look, fields=(ink,), view=View(
+        cells=1.0, focus=(4.5, 4.5), far=0.0))  # fmt: skip
+    assert alone[90, 90] == 1 and alone[50, 130] < 0.5
+    np.testing.assert_array_equal(
+        halftone_dots(ink, 90, 120, look, view=View())[0], halftone_coverage(ink, 90, 120, look)
+    )
+
+
+def test_pull_apart_opens_a_gap_and_closes():
+    grid = np.ones((32, 32), np.float32)
+    along, _ = cut_path(32, (0.5, 0.5), 0.3, 0.02, 1)
+    np.testing.assert_array_equal(pull_apart(grid, along, 0.3, 0), grid)
+    opened = pull_apart(grid, along, 0.3, 2.0)
+    assert (opened[np.abs(along) < 2] == 0).all() and opened[16, 4] == 1 == opened[16, 28]
+
+
+def test_story_draws_every_beat_and_loops():
+    arch = Arch(signal=2)
+    w = random_weights(arch, np.random.default_rng(0))
+    crack = {"kind": "crack", "center": (0.5, 0.5), "width": 0.1, "wiggle": 0.03}
+    story = Story(
+        width=108, height=192, fps=10, grow_steps=8, heal_steps=5, live_hz=3,
+        cuts=({**crack, "angle": 20, "hand": 1}, {**crack, "angle": 150, "hand": 2}),
+        captions={"crack1": "A", "heal1": "B", "end": "A"},
+    )  # fmt: skip
+    tale = Tale(story, w, arch, 16, Signal(kind="memory"), PAPER, Look())
+    beats = story_beats(story)
+    assert [b for b, *_ in beats][:5] == ["crack1", "apart1", "broken1", "heal1", "crack2"]
+    for (_, s0, d0), (_, s1, _) in pairwise(beats):
+        assert abs(s0 + d0 - s1) < 1e-9
+    for _, start, length in beats:
+        f = tale.frame(round((start + length / 2) * story.fps))
+        assert f.shape == (192, 108, 3) and f.dtype == np.uint8
+    np.testing.assert_array_equal(tale.frame(tale.frames), tale.frame(0))
+    # the form at the end is the form at the start, and so is the line above
+    end, length = beats[-1][1:]
+    np.testing.assert_array_equal(
+        tale.state("end", length, length, end + length)[0], tale.cracked(0, 0.0, 0.0)[0]
+    )
+    assert tale.caption(0) == tale.caption(end + length) == "A"

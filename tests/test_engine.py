@@ -7,6 +7,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import torch
+from scipy.ndimage import label
 
 from ki import (
     ALIVE,
@@ -216,3 +217,19 @@ def test_crack_branches_off_its_line():
     rng = np.random.default_rng(0)
     d = Damage(kinds=("crack",), width=(0.03, 0.04), wiggle=0.03)
     assert all(random_wound(48, rng, d).any() for _ in range(5))
+
+
+def test_fracture_is_a_thin_broken_line():
+    def broken(hand, angle=30):
+        return wound(128, "fracture", center=(0.5, 0.5), angle=angle, width=0.0155, hand=hand)
+
+    for hand in range(6):
+        m = broken(hand)
+        np.testing.assert_array_equal(m, broken(hand))
+        assert 128 <= m.sum() < 128 * 128 * 0.06  # right across, and thin
+        _, pieces = label(m, np.ones((3, 3)))
+        assert pieces == 1  # the branches leave the line, nothing floats
+    assert (broken(1) != broken(2)).any() and (broken(1) != broken(1, 90)).any()
+    d = Damage(kinds=("fracture",), width=(0.012, 0.02))
+    rng = np.random.default_rng(0)
+    assert all(random_wound(128, rng, d).any() for _ in range(5))

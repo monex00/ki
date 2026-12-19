@@ -15,7 +15,9 @@ import json
 import math
 import subprocess
 import tomllib
-from dataclasses import asdict, dataclass, replace
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -30,19 +32,32 @@ from ki import (
     PALETTES,
     PIECES,
     SIGNATURE,
+    Dots,
+    Look,
+    View,
+    cell_dots,
+    cells_sheet,
     contact_sheet,
+    cut_path,
+    edge_step,
+    gold_relief,
     halftone,
     halftone_coverage,
+    halftone_dots,
     hand_offset,
     hex_rgb,
     load_pieces,
     load_weights,
     make_target,
     mono_font,
+    paint,
     piece_params,
     piece_signal,
+    pull_apart,
     resolve,
+    run_cuts,
     run_script,
+    sign,
     target_error,
     wound,
 )
@@ -68,12 +83,11 @@ def label(t, script):
 
 
 @dataclass(frozen=True)
-class Reel:
-    """A 9:16 reel: acts (one piece each: seed, grow, cut, regrow) joined by a
-    circle that opens on the next act, and closes back on the first, so the
-    reel loops. Framed as unbroken-line's reels: the form drawn smaller, its
-    name above, the rule under it, a credit line, all inside the part of the
-    screen Instagram leaves free. Times in seconds, sizes in fractions."""
+class Frame:
+    """What every 9:16 reel shares: the size, the texts around the picture
+    inside the part of the screen Instagram leaves free (a line above, the
+    rule under it, a credit line), the dots' motion, the encoding. Times in
+    seconds, sizes in fractions."""
 
     width: int = 2160
     height: int = 3840
@@ -89,6 +103,19 @@ class Reel:
     credit_size: float = 0.0185  # IBM Plex Mono
     credit_alpha: float = 0.65
     credit: str = "one rule in every cell, from one seed"
+    wobble: float = 0.12  # the dots drift around their place, in pitches: never still
+    wobble_hz: float = 0.4
+    # encoding (reel playbook)
+    crf: int = 14
+    preset: str = "slow"
+
+
+@dataclass(frozen=True)
+class Reel(Frame):
+    """Acts (one piece each: seed, grow, cut, regrow) joined by a circle that
+    opens on the next act, and closes back on the first, so the reel loops.
+    The form is drawn smaller, as in unbroken-line's reels."""
+
     # an act
     seed_hold: float = 0.6  # the seed alone, after the circle
     grow: float = 4.0
@@ -103,13 +130,8 @@ class Reel:
     line_width: float = 0.005  # the cutting line, fraction of the width
     line_over: float = 0.04  # the line runs past the grid, fraction of its side
     line_taper: float = 0.35  # the stroke's width at its ends, fraction of its middle
-    wobble: float = 0.12  # the dots drift around their place, in pitches: never still
-    wobble_hz: float = 0.4
     drift: float = 0.8  # the cut half moves away and fades, while the rest regrows
     drift_by: float = 0.12  # how far it moves, fraction of the grid's side
-    # encoding (reel playbook)
-    crf: int = 14
-    preset: str = "slow"
 
 
 def ease_inout(u):
@@ -182,7 +204,7 @@ def text_layer(reel, title, palette):
     d = ImageDraw.Draw(img)
     ink = palette["ink"]
     d.text((W / 2, reel.title_at * H), title, font=serif_font(reel.title_size * W),
-           fill=ink, anchor="ms")  # fmt: skip
+           fill=ink, anchor="ms", align="center")  # fmt: skip
     segs = formula_segments(reel.formula_size * W)
     x = (W - sum(f.getlength(t) for t, f, _ in segs)) / 2
     for t, f, dy in segs:
@@ -350,6 +372,63 @@ def reel_frame(reel, acts, timeline, k):
     return circle_mix(reel, nxt, last, (1 - u) * far, center)  # closes on the first act
 
 
+def reel_stem(slug, reel, draft, take=None):
+    """Where a reel goes, without the suffix."""
+    out_dir = OUT / "reel"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = out_dir / (f"{slug}_draft_{reel.width}" if draft else f"{slug}_{reel.width}")
+    # every draft its own file
+    return stem if take is None else stem.with_name(f"{stem.name}_v{take}")
+
+
+def key_frames(images, path, columns=6):
+    """Small frames side by side, in order, as one picture."""
+    w, h = images[0].size
+    sheet = Image.new("RGB", (columns * w, -(-len(images) // columns) * h), "#808080")
+    for j, img in enumerate(images):
+        sheet.paste(img, ((j % columns) * w, (j // columns) * h))
+    sheet.save(path)
+
+
+def encode(reel, frames, stem, marks):
+    """Frames (uint8 arrays, in order) piped to ffmpeg -> stem.mp4, and the
+    frames in `marks` as a sheet next to it."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{reel.width}x{reel.height}",
+        "-r", str(reel.fps), "-i", "-",
+        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(reel.crf), "-preset", reel.preset,
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-color_range", "tv", "-movflags", "+faststart", str(stem.with_suffix(".mp4")),
+    ]  # fmt: skip
+    shots = []
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as ff:
+        for k, f in enumerate(frames):
+            ff.stdin.write(f.tobytes())
+            if k in marks:
+                shots.append(Image.fromarray(f).reduce(4))
+        ff.stdin.close()
+        if ff.wait():
+            raise RuntimeError("ffmpeg failed")
+    key_frames(shots, f"{stem}_frames.png")
+
+
+def write_report(slug, reel, stem, n, marks, **more):
+    report = {
+        "reel": slug,
+        "params": asdict(reel),
+        **more,
+        "frames": n,
+        "seconds": n / reel.fps,
+        "sheet_frames": sorted(marks),
+        "video": str(stem.with_suffix(".mp4")),
+    }
+    stem.with_suffix(".json").write_text(json.dumps(report, indent=2))
+    print(stem.with_suffix(".mp4"), f"{n} frames, {n / reel.fps:.1f} s")
+    return report
+
+
 def render_reel(slug, entry, pieces, draft, take=None):
     """Every frame of a reel, piped to ffmpeg; params and a sheet of key frames
     next to the mp4."""
@@ -370,47 +449,10 @@ def render_reel(slug, entry, pieces, draft, take=None):
         )
     timeline = reel_timeline(reel, len(acts))
     n = reel_frames(reel, len(acts))
-    out_dir = OUT / "reel"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = out_dir / (f"{slug}_draft_{reel.width}" if draft else f"{slug}_{reel.width}")
-    if take is not None:  # every draft its own file
-        stem = stem.with_name(f"{stem.name}_v{take}")
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{reel.width}x{reel.height}",
-        "-r", str(reel.fps), "-i", "-",
-        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(reel.crf), "-preset", reel.preset,
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-        "-color_range", "tv", "-movflags", "+faststart", str(stem.with_suffix(".mp4")),
-    ]  # fmt: skip
+    stem = reel_stem(slug, reel, draft, take)
     marks = sheet_times(reel, timeline)
-    shots = {}
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as ff:
-        for k in range(n):
-            f = reel_frame(reel, acts, timeline, k)
-            ff.stdin.write(f.tobytes())
-            if k in marks:
-                shots[k] = Image.fromarray(f).reduce(4)
-        ff.stdin.close()
-        if ff.wait():
-            raise RuntimeError("ffmpeg failed")
-    sheet = Image.new("RGB", (6 * shots[0].width, -(-len(shots) // 6) * shots[0].height), "#808080")
-    for j, k in enumerate(sorted(shots)):
-        sheet.paste(shots[k], ((j % 6) * shots[k].width, (j // 6) * shots[k].height))
-    sheet.save(f"{stem}_frames.png")
-    report = {
-        "reel": slug,
-        "params": asdict(reel),
-        "acts": used,
-        "frames": n,
-        "seconds": n / reel.fps,
-        "sheet_frames": sorted(shots),
-        "video": str(stem.with_suffix(".mp4")),
-    }
-    stem.with_suffix(".json").write_text(json.dumps(report, indent=2))
-    print(stem.with_suffix(".mp4"), f"{n} frames, {n / reel.fps:.1f} s")
-    return report
+    encode(reel, (reel_frame(reel, acts, timeline, k) for k in range(n)), stem, marks)
+    return write_report(slug, reel, stem, n, marks, acts=used)
 
 
 def sheet_times(reel, timeline):
@@ -428,6 +470,315 @@ def sheet_times(reel, timeline):
     n = reel_frames(reel, sum(k == "act" for k, *_ in timeline))
     ks.add(n - 1)
     return {k for k in ks if 0 <= k < n}
+
+
+# --------------------------------------------------------------- the story
+
+
+@dataclass(frozen=True)
+class Story(Frame):
+    """A reel that tells one piece that remembers its wounds: the whole form,
+    cracked and healed a few times, the gold adding up; then the camera goes
+    down to the cells, to one cell and its neighbours, to one cell alone; and
+    from one cell the form grows again, up to the first frame, so it loops."""
+
+    title_at: float = 0.175
+    title_size: float = 0.082
+    credit_size: float = 0.021
+    grid: float = 1.14  # the grid's side, fraction of the width (the form has margins)
+    center: float = 0.47  # the grid's centre, fraction of the height
+    window: tuple = (0.27, 0.745, 0.02)  # the dots live here (top, bottom, soft), clear of texts
+    captions: dict = field(default_factory=dict)  # beat -> the line above, from that beat on
+    # the cells' life
+    cuts: tuple = ()  # wound() keywords, one table each
+    seed: int = 0
+    grow_steps: int = 300
+    heal_steps: int = 100
+    live_hz: float = 30.0  # steps per second while the camera looks at the cells
+    # a crack: it runs across the form, the sides move apart, stay, and close on the healing
+    crack: tuple = (0.35, 0.25, 0.25)  # one length per cut, as the next three
+    apart: tuple = (0.25, 0.2, 0.2)
+    broken: tuple = (0.45, 0.15, 0.15)
+    heal: tuple = (2.2, 1.4, 1.4)
+    gap: float = 1.4  # how far each side moves, cells
+    close: float = 0.45
+    front: float = 2.0  # how soft the running end of a crack is, cells
+    # the camera
+    hold: float = 0.8
+    zoom: float = 2.5
+    cells: float = 0.3  # a screen full of cells
+    thin: float = 0.5  # all go but one cell and its neighbours
+    neighbours: float = 1.4
+    alone: float = 0.4  # the neighbours go
+    one: float = 0.5  # one cell: the seed
+    grow: float = 3.8
+    out: float = 1.3  # the camera comes back while the form grows
+    end: float = 0.5
+    shutter: float = 0.5  # while the camera moves, frames are exposed for this part of their time
+    exposures: int = 6  # and are the mean of this many drawings (the dots would strobe)
+    cell: float = 0.2  # a cell's side when the camera is closest, fraction of the width
+    ease: float = 2.0  # step = n * u**ease: slow at first, when most happens
+    grow_ease: float = 2.6  # the same for the growth: the camera is back before it fills up
+    glint: float = 1.0  # a light passes over the gold when a crack has healed: how long
+
+
+def story_beats(story):
+    """[(beat, start, length)], in order."""
+    parts = []
+    for i in range(len(story.cuts)):
+        for name in ("crack", "apart", "broken", "heal"):
+            parts.append((f"{name}{i + 1}", getattr(story, name)[i]))
+    for name in ("hold", "zoom", "cells", "thin", "neighbours", "alone", "one", "grow", "end"):
+        parts.append((name, getattr(story, name)))
+    out, t = [], 0.0
+    for name, d in parts:
+        out.append((name, t, d))
+        t += d
+    return out
+
+
+def story_frames(story):
+    _, start, length = story_beats(story)[-1]
+    return round((start + length) * story.fps)
+
+
+def seam_cell(ink, memory, look):
+    """The cell (x, y) the camera goes to: on the seam, with both gold and
+    ink among its neighbours, the nearest to the middle of the grid."""
+    gold = edge_step(memory, look) > 0.5
+    share = ndimage.uniform_filter(gold.astype(np.float32), 3)
+    full = ndimage.minimum_filter(ink, 3) > 0.6
+    ok = gold & full & (share > 0.4) & (share < 0.8)
+    ok = ok if ok.any() else gold if gold.any() else ink >= ink.max()
+    y, x = np.nonzero(ok)
+    c = (np.array(ink.shape) - 1) / 2
+    k = np.argmin((y - c[0]) ** 2 + (x - c[1]) ** 2)
+    return int(x[k]), int(y[k])
+
+
+class Tale:
+    """A Story on a piece's weights: its states, then any frame of it."""
+
+    def __init__(self, story, w, arch, size, signal, palette, look):
+        self.story, self.palette, self.size = story, palette, size
+        self.beats = story_beats(story)
+        self.frames = story_frames(story)
+        at = {name: start for name, start, _ in self.beats}
+        self.looking = at["hold"]  # from here the cells live on their own clock
+        live = math.ceil((at["one"] + story.one - at["hold"]) * story.live_hz) + 1
+        rest = [story.heal_steps] * len(story.cuts)
+        rest[-1] += live
+        self.cuts = [dict(c) for c in story.cuts]
+        runs = run_cuts(w, arch, size, story.grow_steps, self.cuts, rest, signal, story.seed)
+        self.growth, self.healing = runs[0][..., 0], runs[1:]
+        # only the band the dots live in is drawn
+        self.band = tuple(round(v * story.height) for v in story.window[:2])
+        self.look = replace(
+            look,
+            fill=story.grid * story.width / min(story.width, self.band[1] - self.band[0]),
+            wobble=story.wobble,
+            wobble_hz=story.wobble_hz,
+            wobble_period=self.frames / story.fps,
+        )
+        self.paths = []
+        for c in self.cuts:
+            a = math.radians(c["angle"])
+            along, run = cut_path(size, c["center"], a, c.get("wiggle", 0.0), c.get("hand", 0))
+            run = run if math.cos(a) >= 0 else -run  # a crack runs downwards
+            gone = wound(size, **c)
+            on = run[gone & (self.growth[-1] > look.min_ink)]
+            self.paths.append((a, along, run, gone, on.min(), on.max()))
+        last = self.healing[-1][story.heal_steps]
+        self.cell = seam_cell(last[..., 0], last[..., 1], look)
+        self.texts = {
+            c: text_layer(story, c, palette) for c in {"", *story.captions.values()}
+        }  # fmt: skip
+
+    def beat_at(self, t):
+        for name, start, length in self.beats:
+            if t < start + length - 1e-9:
+                break
+        return name, t - start, length
+
+    def caption(self, t):
+        line = ""
+        for name, start, _ in self.beats:
+            if start <= t + 1e-9:
+                line = self.story.captions.get(name, line)
+        return line
+
+    @staticmethod
+    def between(states, x):
+        """The state at a fractional step: the two nearest, blended."""
+        i = min(int(x), len(states) - 1)
+        j = min(i + 1, len(states) - 1)
+        return (1 - (x - int(x))) * states[i] + (x - int(x)) * states[j]
+
+    def grown(self):
+        ink = self.growth[-1]
+        return ink, np.zeros_like(ink)
+
+    def cracked(self, i, done, gap):
+        """Before cut i heals: the crack run up to `done` (0..1), the sides
+        `gap` cells from their place."""
+        a, along, run, gone, first, last = self.paths[i]
+        if i == 0:
+            ink, mem = self.grown()
+        else:
+            ink, mem = np.moveaxis(self.healing[i - 1][self.story.heal_steps], -1, 0)
+        soft = self.story.front
+        tip = first - soft + (last - first + 2 * soft) * done
+        left = 1 - gone * np.clip((tip - run) / soft + 0.5, 0, 1)
+        return [pull_apart(g * left, along, a, gap) for g in (ink, mem)]
+
+    def state(self, name, tb, length, t):
+        """(ink, memory) to draw."""
+        story = self.story
+        u = tb / length if length else 1.0
+        if name[-1].isdigit():
+            i, what = int(name[-1]) - 1, name[:-1]
+            if what == "crack":
+                return self.cracked(i, u, 0.0)
+            if what in ("apart", "broken"):
+                return self.cracked(i, 1.0, story.gap * (ease_out(u) if what == "apart" else 1))
+            a, along = self.paths[i][:2]
+            x = story.heal_steps * u**story.ease
+            gap = story.gap * (1 - float(ease_inout(tb / story.close)))
+            return [
+                pull_apart(g, along, a, gap)
+                for g in np.moveaxis(self.between(self.healing[i], x), -1, 0)
+            ]
+        if name in ("grow", "end"):
+            x = story.grow_steps * (u**story.grow_ease if name == "grow" else 1.0)
+            ink = self.between(self.growth, x)
+            c = self.size // 2  # the seed has no ink: it is drawn, until its neighbours have some
+            ink[c, c] = max(ink[c, c], 1 - x / story.heal_steps)
+            return ink, np.zeros_like(ink)
+        x = story.heal_steps + (t - self.looking) * story.live_hz
+        ink, mem = np.moveaxis(self.between(self.healing[-1], x), -1, 0)
+        if name == "one":  # any cell could be the seed: the gold leaves it
+            e = float(ease_inout(u))
+            ink, mem = ink + (1 - ink) * e, mem * (1 - e)
+        return ink, mem
+
+    def view(self, name, tb, length):
+        story, n = self.story, self.size
+        top, bottom = self.band
+
+        def in_band(y):  # fraction of the height -> fraction of the band
+            return (y * story.height - top) / (bottom - top)
+
+        y0, y1, soft = story.window
+        soft = soft * story.height / (bottom - top)
+        wide = View(at=(0.5, in_band(story.center)), window=(in_band(y0), in_band(y1), soft))
+        near_zoom = story.cell * n / story.grid
+        u = tb / length if length else 1.0
+        middle = np.array([n / 2, n / 2])
+        if name in ("zoom", "cells", "thin", "neighbours", "alone", "one"):
+            to = np.array(self.cell) + 0.5
+            e = float(ease_inout(u)) if name == "zoom" else 1.0
+        elif name == "grow":
+            to = np.array([n // 2, n // 2]) + 0.5
+            e = 1 - float(ease_inout(tb / story.out))
+        else:
+            return wide
+        z = near_zoom**e
+        # the point we go to crosses the screen evenly, whatever the zoom
+        focus = to - (to - middle) * (1 - e) / z
+        size = 1 - float(ease_inout(u))
+        near = {"alone": size, "one": 0.0, "grow": 1 - e}.get(name, 1.0)
+        far = {"thin": size, "neighbours": 0.0, "alone": 0.0, "one": 0.0, "grow": 1 - e}
+        return replace(
+            wide, zoom=z, focus=tuple(focus), cells=e, near=near, far=far.get(name, 1.0)
+        )  # fmt: skip
+
+    def sweep(self, name, tb, length):
+        """Where the light over the gold is, or None."""
+        story = self.story
+        since = None
+        if name.startswith("heal"):
+            since = tb - (length - story.glint)
+        if since is None or since < 0:
+            return None
+        margin = 3 * self.look.glint_width
+        return -margin + (1 + 2 * margin) * since / story.glint
+
+    def picture(self, t):
+        """The band the dots live in, `t` seconds into the reel."""
+        name, tb, length = self.beat_at(t)
+        ink, mem = self.state(name, tb, length, t)
+        light = gold_relief(mem, self.look, self.sweep(name, tb, length))
+        W, H = self.story.width, self.band[1] - self.band[0]
+        cov, (m, light) = halftone_dots(
+            ink, W, H, self.look, t, (mem, light), self.view(name, tb, length)
+        )
+        return np.asarray(paint(cov, self.palette, edge_step(m, self.look), light))
+
+    def frame(self, k):
+        """Frame k of the reel. The frame after the last is the first."""
+        story = self.story
+        t = (k % self.frames) / story.fps
+        name, tb, _ = self.beat_at(t)
+        times = [t]
+        if name == "zoom" or (name == "grow" and tb < story.out):
+            n = story.exposures
+            times = [t + story.shutter / story.fps * (j / n) for j in range(n)]
+        drawn = np.mean([self.picture(x) for x in times], axis=0)
+        out = self.texts[self.caption(t)].copy()
+        out[self.band[0] : self.band[1]] = np.round(drawn).astype(np.uint8)
+        return out
+
+
+def ease_out(u):
+    return 1 - (1 - np.clip(u, 0.0, 1.0)) ** 3
+
+
+_tale = None  # each worker's own copy
+
+
+def _take_tale(tale):
+    global _tale
+    _tale = tale
+
+
+def _tale_frame(k, small=1):
+    f = _tale.frame(k)
+    return f if small == 1 else np.asarray(Image.fromarray(f).reduce(small))
+
+
+def story_marks(story):
+    """Frames worth a look: the first, every beat's middle, the last."""
+    n = story_frames(story)
+    ks = {0, n - 1} | {round((t + d / 2) * story.fps) for _, t, d in story_beats(story)}
+    grow = next((t, d) for name, t, d in story_beats(story) if name == "grow")
+    ks |= {round((grow[0] + f * grow[1]) * story.fps) for f in (0.15, 0.3, 0.7)}
+    return {k for k in ks if 0 <= k < n}
+
+
+def render_story(slug, entry, pieces, draft, take=None, workers=10, stills=False):
+    """A [[reel]] with a `story`: as render_reel, its frames drawn by a few
+    processes (any frame can be drawn alone). `stills`: only the key frames."""
+    story = resolve(Story, entry["story"])
+    if draft:
+        story = replace(story, width=story.width // 2, height=story.height // 2)
+    (piece,), (run,) = entry["pieces"], entry["runs"]
+    p = pieces[piece]
+    # the piece's look, then the reel's own
+    look = resolve(Look, {**asdict(piece_params(p)[-1]), **entry.get("look", {})})
+    w, arch, meta = load_weights(OUT / "runs" / run / "weights.npz")
+    palette = PALETTES[p.get("palette", "paper")]
+    tale = Tale(story, w, arch, meta["target"]["size"], piece_signal(p), palette, look)
+    stem = reel_stem(slug, story, draft, take)
+    marks = story_marks(story)
+    with ProcessPoolExecutor(workers, initializer=_take_tale, initargs=(tale,)) as pool:
+        if stills:
+            shots = pool.map(partial(_tale_frame, small=4), sorted(marks))
+            key_frames([Image.fromarray(f) for f in shots], f"{stem}_stills.png")
+            print(f"{stem}_stills.png", sorted(marks))
+            return None
+        encode(story, pool.map(_tale_frame, range(tale.frames), chunksize=4), stem, marks)
+    used = {"piece": piece, "run": run, "palette": p.get("palette"), "look": asdict(tale.look)}
+    return write_report(slug, story, stem, tale.frames, marks, **used, cell=tale.cell)
 
 
 def load_reels(path=PIECES):
@@ -451,10 +802,15 @@ def main(argv=None):
         "--cut", choices=("half", "disc", "line"), default=None, help="default: the piece's"
     )
     ap.add_argument("--take", type=int, default=None, help="reel: a version number in the name")
+    ap.add_argument("--stills", action="store_true", help="reel with a story: key frames only")
     args = ap.parse_args(argv)
     if (args.format == "reel") != (args.piece in reels):
         ap.error("--format reel takes a reel, the other formats a piece")
     if args.format == "reel":
+        if "story" in reels[args.piece]:
+            return render_story(
+                args.piece, reels[args.piece], pieces, args.draft, args.take, stills=args.stills
+            )
         return render_reel(args.piece, reels[args.piece], pieces, args.draft, args.take)
 
     entry = pieces[args.piece]
@@ -469,6 +825,7 @@ def main(argv=None):
     ink_t, alive_t = make_target(entry["target"], resolve(type(tgt_cfg), meta["target"]))
     pal_name = args.palette or entry.get("palette", "paper")
     palette = PALETTES[pal_name]
+    dots = resolve(Dots, entry.get("dots"))
 
     signal = piece_signal(entry)
     remembers = signal.kind == "memory"
@@ -476,6 +833,9 @@ def main(argv=None):
 
     def memory(t):  # the gold, for pieces that remember their wounds
         return frames[t][..., MEMORY] if remembers else None
+
+    def cells(t):
+        return frames[t][..., INK], frames[t][..., ALIVE], memory(t)
 
     errors = {f"{t:g}": target_error(s, ink_t, alive_t) for t, s in frames.items()}
     alive = {f"{t:g}": int((s[..., ALIVE] > arch.alive_threshold).sum()) for t, s in frames.items()}
@@ -488,20 +848,28 @@ def main(argv=None):
     if args.format == "still":
         # the grown form; a piece that remembers: after the cut, with its scar
         t = script.grow + script.regrow if remembers else script.grow
-        img = halftone(frames[t][..., INK], px, px, palette, look, memory=memory(t))
+        if "mid" in palette:
+            art = cell_dots(*cells(t), px, px, palette, dots)
+            img = sign(Image.fromarray(np.round(art).astype(np.uint8)), palette, look, SIGNATURE)
+        else:
+            img = halftone(frames[t][..., INK], px, px, palette, look, memory=memory(t))
         shown = [t]
     else:
         shown = sheet_steps(script)
         tile = px // 3
-        img = contact_sheet(
-            [frames[t][..., INK] for t in shown],
-            [label(t, script) for t in shown],
-            tile,
-            3,
-            palette,
-            look,
-            memories=[memory(t) for t in shown],
-        )
+        labels = [label(t, script) for t in shown]
+        if "mid" in palette:
+            img = cells_sheet([cells(t) for t in shown], labels, tile, 3, palette, dots, look)
+        else:
+            img = contact_sheet(
+                [frames[t][..., INK] for t in shown],
+                labels,
+                tile,
+                3,
+                palette,
+                look,
+                memories=[memory(t) for t in shown],
+            )
     img.save(stem.with_suffix(".png"))
     g = script.grow
     report = {
@@ -511,6 +879,7 @@ def main(argv=None):
         "arch": asdict(arch),
         "script": asdict(script),
         "look": asdict(look),
+        "dots": asdict(dots),
         "train": meta.get("train"),
         "iters": meta.get("iters"),
         "shown": [f"{t:g}" for t in shown],

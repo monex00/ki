@@ -19,6 +19,7 @@ with app.setup:
     # source of truth for inference (the numpy NCA), the targets, the damage
     # and the drawing. Training (torch) lives in train.py and is tested against
     # the numpy model here.
+    import itertools
     import json
     import math
     import tomllib
@@ -40,7 +41,16 @@ with app.setup:
     # (the gold of a wound's memory), set per piece.
     PAPER = {"bg": "#f4f0e8", "ink": "#383b3e", "accent": "#c39a3e"}
     NIGHT = {"bg": "#1d252b", "ink": "#fbfcfc", "accent": "#d8ae4f"}
-    PALETTES = {"paper": PAPER, "night": NIGHT}
+    # pop: one dot for each cell, its colour from its ink (see cell_dots)
+    POP = {
+        "bg": "#121212",
+        "ink": "#f6ecdc",  # texts
+        "light": "#f6ecdc",
+        "mid": "#e5252d",
+        "dark": "#7d1016",
+        "accent": "#ffc21a",
+    }
+    PALETTES = {"paper": PAPER, "night": NIGHT, "pop": POP}
     SIGNATURE = "monex00, 2026"
 
     # The state of a cell: channel 0 is ink (the tone it shows), channel 1 says
@@ -149,6 +159,43 @@ class Look:
     wobble_hz: float = 0.4  # how fast, on average; every dot has its own pace and phase
     wobble_period: float = 0.0  # seconds after which every dot is back (0: no period)
     accent_edge: tuple = (0.35, 0.6)  # memory -> accent: none below, full above (a crisp seam)
+    cell_dot: float = 0.43  # radius of a full dot when the screen is the cells (View.cells = 1)
+    cell_wobble: float = 0.35  # how much of the wobble is left on that screen
+    relief: float = 1.3  # the gold seam as a raised line lit from the upper left: how strongly
+    relief_blur: float = 0.9  # how round the raised line is, cells
+    glint: float = 0.55  # a band of light passing over the gold: how bright
+    glint_width: float = 0.07  # and how wide, fraction of the side
+
+
+@app.class_definition
+@dataclass(frozen=True)
+class Dots:
+    """Pop art made of the cells: one dot for each living cell, in a POP
+    palette. Light, half shade, shade: three flat colours, as a comic prints;
+    a cell that remembers a wound is gold. Radii in cells, 0.5: they touch."""
+
+    light_to: float = 0.33  # ink up to here: a light dot
+    mid_to: float = 0.75  # up to here: half shade; above: shade
+    alive: float = 0.5  # a cell is drawn when its alive channel is above this
+    gold: float = 0.5  # and is gold when its memory is above this
+    light: float = 0.49
+    mid: tuple = (0.47, 0.31)  # half shade: from its lighter end to its darker one
+    dark: tuple = (0.25, 0.19)
+    accent: float = 0.5
+
+
+@app.class_definition
+@dataclass(frozen=True)
+class View:
+    """The camera on a halftone. The default is the whole grid, centred."""
+
+    zoom: float = 1.0
+    focus: tuple = None  # the point (x, y), in cells, the camera holds; None: the middle
+    at: tuple = (0.5, 0.5)  # where that point shows, fraction of the image
+    cells: float = 0.0  # 0: the turned halftone screen. 1: one dot for each cell
+    near: float = 1.0  # with cells = 1: size of the 8 dots around the focus
+    far: float = 1.0  # and of all the others
+    window: tuple = None  # (top, bottom, soft), fraction of the height: dots shrink outside
 
 
 @app.function
@@ -553,7 +600,9 @@ def wound(
     kind "disc": a round hole. "line": a straight cut of some width. "half":
     the half-plane the angle points to (through the centre by default).
     "crack": a line with one or two thinner branches off it, as a cracked
-    bowl has (their places and turns picked by `hand`). Unset geometry is
+    bowl has (their places and turns picked by `hand`).
+    "fracture": a broken line with kinks and thin branches, as brittle things
+    break, all its turns picked by `hand`. Unset geometry is
     drawn from `rng` within `damage`'s ranges. With `wiggle`, line, crack and
     half cuts follow hand_offset (seed `hand`), as if drawn by hand."""
     d = damage or Damage()
@@ -568,14 +617,12 @@ def wound(
         r = (radius if radius is not None else rng.uniform(*d.radius)) * size
         return (xx - cx) ** 2 + (yy - cy) ** 2 < r * r
     a = math.radians(angle if angle is not None else rng.uniform(0, 360))
-    # signed distance along the direction the angle points to (y up on screen),
-    # from the cut's path: straight, or by hand
-    along = (xx - cx) * math.cos(a) - (yy - cy) * math.sin(a)
-    tangent = (xx - cx) * math.sin(a) + (yy - cy) * math.cos(a)
-    if wiggle:
-        along = along - hand_offset(tangent / size, wiggle, hand) * size
+    along, _ = cut_path(size, center, a, wiggle, hand)
     if kind == "half":
         return along > 0
+    if kind == "fracture":
+        wdt = (width if width is not None else rng.uniform(*d.width)) * size
+        return fracture(size, (cx, cy), a, wdt, hand)
     if kind not in ("line", "crack"):
         raise ValueError(f"unknown damage {kind!r}")
     wdt = (width if width is not None else rng.uniform(*d.width)) * size
@@ -583,6 +630,67 @@ def wound(
     if kind == "crack":
         m |= crack_branches(size, (cx, cy), a, wdt, wiggle, hand, xx, yy)
     return m
+
+
+@app.function
+def fracture(size, centre, a, wdt, hand, branches=3):
+    """A crack through `centre` (cells) along the angle `a`, straight pieces
+    with a kink between them, `wdt` cells wide, right across the grid, and
+    branches of the same width that leave it at its kinks and soon stop."""
+    r = np.random.default_rng(hand)
+    along = np.array([math.sin(a), math.cos(a)])  # x, y down
+
+    def walk(p, d, piece, count, turn):
+        pts, heading = [np.asarray(p, float)], math.atan2(d[1], d[0])
+        for _ in range(count):
+            b, length = heading + r.uniform(-turn, turn), piece * size * r.uniform(0.5, 1.5)
+            pts.append(pts[-1] + length * np.array([math.cos(b), math.sin(b)]))
+        return pts
+
+    main = walk(centre, -along, 0.07, 14, 0.65)[::-1][:-1] + walk(centre, along, 0.07, 14, 0.65)
+    paths = [main]
+    for _ in range(branches):
+        k = len(main) // 2 + int(r.integers(-5, 6))
+        turn, way = r.uniform(0.6, 1.1) * r.choice([-1, 1]), r.choice([-1, 1])
+        c, s = math.cos(turn), math.sin(turn)
+        d = way * np.array([c * along[0] - s * along[1], s * along[0] + c * along[1]])
+        paths.append(walk(main[k], d, 0.045, int(r.integers(2, 5)), 0.5))
+    yy, xx = np.mgrid[0:size, 0:size] + 0.5
+    m = np.zeros((size, size), bool)
+    for pts in paths:
+        for p, q in itertools.pairwise(pts):
+            v = q - p
+            t = np.clip(((xx - p[0]) * v[0] + (yy - p[1]) * v[1]) / (v @ v), 0, 1)
+            m |= np.hypot(xx - p[0] - t * v[0], yy - p[1] - t * v[1]) < wdt / 2
+    return m
+
+
+@app.function
+def cut_path(size, center, a, wiggle=0.0, hand=0):
+    """(along, tangent) of every cell, in cells: the signed distance from a
+    cut's path, straight or by hand, positive on the side the angle `a`
+    (radians, y up on screen) points to, and the place along it."""
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) + 0.5
+    x, y = xx - center[0] * size, yy - center[1] * size
+    along = x * math.cos(a) - y * math.sin(a)
+    tangent = x * math.sin(a) + y * math.cos(a)
+    if wiggle:
+        along = along - hand_offset(tangent / size, wiggle, hand) * size
+    return along, tangent
+
+
+@app.function
+def pull_apart(grid, along, a, gap):
+    """A grid drawn with its two sides of a cut moved `gap` cells away from
+    each other (drawing only: the cells do not move)."""
+    if gap <= 0:
+        return grid
+    yy, xx = np.mgrid[0 : grid.shape[0], 0 : grid.shape[1]].astype(np.float32)
+    side = np.where(along > 0, 1.0, -1.0) * gap
+    out = map_coordinates(
+        grid.astype(np.float32), [yy + side * math.sin(a), xx - side * math.cos(a)], order=1
+    )
+    return out * (np.abs(along) > gap)
 
 
 @app.function
@@ -660,12 +768,36 @@ def random_wound(size, rng, damage=None):
     (by hand if damage.wiggle)."""
     d = damage or Damage()
     kind = d.kinds[rng.integers(len(d.kinds))]
-    if kind == "crack" or (d.wiggle and kind in ("line", "half")):
+    if kind in ("crack", "fracture") or (d.wiggle and kind in ("line", "half")):
         return wound(size, kind, rng, d, wiggle=d.wiggle, hand=int(rng.integers(2**31)))
     return wound(size, kind, rng, d)
 
 
 # --- running a piece ------------------------------------------------------------
+
+
+@app.function
+def run_cuts(w, arch, size, grow, cuts, rest, signal=None, seed=0, channel=(INK, MEMORY)):
+    """Grow from the seed for `grow` steps, then one cut after the other:
+    `cuts` is a list of wound() keywords, `rest` the steps run after each.
+    -> [growth, after cut 1, after cut 2, ...], each (steps + 1, size, size,
+    len(channel)); the first state after a cut is the one right after it."""
+    rng = np.random.default_rng(seed)
+    s = seed_state(size, arch)
+
+    def run(s, n):
+        kept = [s[..., list(channel)]]
+        for _ in range(n):
+            s = step(s, w, arch, rng)
+            kept.append(s[..., list(channel)])
+        return s, np.stack(kept)
+
+    s, frames = run(s, grow)
+    out = [frames]
+    for c, n in zip(cuts, rest, strict=True):
+        s, frames = run(cut(s, wound(size, **c), arch, signal), n)
+        out.append(frames)
+    return out
 
 
 @app.function
@@ -736,52 +868,125 @@ def hex_rgb(hexcolor):
 
 @app.function
 def halftone_coverage(ink, width, height, look=None, time=0.0):
-    """Ink grid (h, w) -> ink coverage (height, width) in 0..1, as dots.
+    """Ink grid (h, w) -> ink coverage (height, width) in 0..1, as dots."""
+    return halftone_dots(ink, width, height, look, time)[0]
+
+
+@app.function
+def halftone_dots(ink, width, height, look=None, time=0.0, fields=(), view=None):
+    """Ink grid (h, w) -> (coverage (height, width) in 0..1, as dots, and the
+    grids in `fields` read at every pixel).
 
     The grid is centred and scaled to cover look.fill of the short side; ink
     is read bicubically at the centre of every dot of a screen turned by
     look.angle, and a dot's radius grows as sqrt(ink), so its area follows
     the tone. Cells never show: the screen does not know the grid. With
     look.wobble every dot drifts a little around its place as `time` (s)
-    goes on, each at its own pace: the drawing never stands still."""
-    look = look or Look()
+    goes on, each at its own pace: the drawing never stands still.
+
+    A View moves the camera. As view.cells goes to 1 the screen turns
+    straight and its pitch becomes the cells': one dot for each cell, with
+    that cell's own ink, and one value of each field for each dot."""
+    look, view = look or Look(), view or View()
     gh, gw = ink.shape
-    pitch = look.pitch * width / 1080
-    scale = look.fill * min(width, height) / max(gh, gw)  # px per cell
-    ox, oy = (width - gw * scale) / 2, (height - gh * scale) / 2
-    a = math.radians(look.angle)
+    z, c = view.zoom, view.cells
+    scale = look.fill * min(width, height) / max(gh, gw)  # px per cell, before the zoom
+    fx, fy = view.focus or (gw / 2, gh / 2)
+    pitch = (look.pitch * width / 1080) ** (1 - c) * scale**c
+    dot_max = look.dot_max + (look.cell_dot - look.dot_max) * c
+    a = math.radians(look.angle) * (1 - c)
     ca, sa = math.cos(a), math.sin(a)
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32) + 0.5
-    xc, yc = xx - width / 2, yy - height / 2
+    xc, yc = (xx - view.at[0] * width) / z, (yy - view.at[1] * height) / z
     # screen coordinates, in pitches; every pixel looks at its four nearest dots
     u, v = (ca * xc + sa * yc) / pitch, (-sa * xc + ca * yc) / pitch
-    fu, fv = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
-    u0, v0 = fu.min(), fv.min()
-    lu, lv = np.mgrid[u0 : fu.max() + 2, v0 : fv.max() + 2]
-    # every dot's centre in image px, then in grid cells: its tone and radius
-    dx, dy = (ca * lu - sa * lv) * pitch + width / 2, (sa * lu + ca * lv) * pitch + height / 2
-    gx, gy = (dx - ox) / scale - 0.5, (dy - oy) / scale - 0.5
+    # (32 bits all along: a frame is mostly memory traffic)
+    u, v = u.astype(np.float32), v.astype(np.float32)
+    fu, fv = np.floor(u), np.floor(v)
+    u0, v0 = int(fu.min()), int(fv.min())
+    lu, lv = np.mgrid[u0 : int(fu.max()) + 2, v0 : int(fv.max()) + 2]
+    # every dot's centre in grid cells: its tone and radius
+    gx = fx + (ca * lu - sa * lv) * pitch / scale - 0.5
+    gy = fy + (sa * lu + ca * lv) * pitch / scale - 0.5
+
+    def at_dots(grid, order):
+        f = map_coordinates(
+            grid.astype(np.float32), [gy.ravel(), gx.ravel()], order=order, prefilter=False
+        )
+        return f.reshape(lu.shape)
+
     # cubic B-spline without prefilter: smooth, and never overshoots, so empty
     # ground stays empty (the interpolating spline rings over the whole image)
-    tone = map_coordinates(
-        ink.astype(np.float32), [gy.ravel(), gx.ravel()], order=3, prefilter=False, cval=0.0
-    )
-    tone = np.clip(tone.reshape(lu.shape), 0, 1)
+    tone = at_dots(ink, 3)
+    if c > 0:
+        tone = (1 - c) * tone + c * at_dots(ink, 0)
+    tone = np.clip(tone, 0, 1)
     tone = np.where(tone < look.min_ink, 0, tone) ** look.gamma
     # +0.5 px: a full dot reaches past the corners by the antialiasing ramp
-    radius = (look.dot_max * pitch + 0.5) * np.sqrt(tone)
-    off_u, off_v = dot_wobble(lu, lv, look, time)
+    radius = (dot_max * pitch * z + 0.5) * np.sqrt(tone)
+    if view.near != 1 or view.far != 1:
+        ring = np.maximum(np.abs(lu), np.abs(lv))
+        radius = radius * np.where(ring == 0, 1.0, np.where(ring == 1, view.near, view.far))
+    if view.window is not None:
+        top, bottom, soft = view.window
+        y = view.at[1] + (sa * lu + ca * lv) * pitch * z / height
+        radius = radius * np.clip(np.minimum(y - top, bottom - y) / soft, 0, 1)
+    calm = 1 - c * (1 - look.cell_wobble)
+    off_u, off_v = ((calm * o).astype(np.float32) for o in dot_wobble(lu, lv, look, time))
+    radius = radius.astype(np.float32)
+    du0, dv0 = u - fu, v - fv  # place inside the screen's square, 0..1
+    iu, iv = (fu - u0).astype(np.int32), (fv - v0).astype(np.int32)
+    px = np.float32(pitch * z)
     cov = np.zeros((height, width), np.float32)
+    best = np.zeros((2, height, width), np.int32) if fields and c > 0 else None
     for i in (0, 1):
         for j in (0, 1):
-            ku, kv = fu + i - u0, fv + j - v0
-            du = (u - (fu + i) - off_u[ku, kv]) * pitch
-            dv = (v - (fv + j) - off_v[ku, kv]) * pitch
+            ku, kv = iu + i, iv + j
+            du = (du0 - np.float32(i) - off_u[ku, kv]) * px
+            dv = (dv0 - np.float32(j) - off_v[ku, kv]) * px
             r = radius[ku, kv]
             # one pixel of antialiasing, faded in for dots smaller than a pixel
-            c = np.clip(r - np.sqrt(du * du + dv * dv) + 0.5, 0, 1) * np.clip(2 * r, 0, 1)
-            np.maximum(cov, c, out=cov)
-    return cov
+            k = np.clip(r - np.sqrt(du * du + dv * dv) + 0.5, 0, 1) * np.clip(2 * r, 0, 1)
+            if best is not None:
+                nearer = k > cov
+                best[0][nearer], best[1][nearer] = ku[nearer], kv[nearer]
+            np.maximum(cov, k, out=cov)
+    if not fields:
+        return cov, []
+    px, py = fx + xc / scale - 0.5, fy + yc / scale - 0.5
+    out = []
+    for grid in fields:
+        f = map_coordinates(grid.astype(np.float32), [py.ravel(), px.ravel()], order=1)
+        f = f.reshape(height, width)
+        if best is not None:  # one value for the whole dot
+            f = (1 - c) * f + c * at_dots(grid, 0)[best[0], best[1]]
+        out.append(np.clip(f, 0, 1))
+    return cov, out
+
+
+@app.function
+def gold_relief(memory, look=None, sweep=None):
+    """The light on a gold seam, 0 (dark) to 1 (bright), per cell: the memory
+    as a raised line lit from the upper left. `sweep` (0..1, optional): where
+    a band of light is on its way across the grid."""
+    look = look or Look()
+    gy, gx = np.gradient(gaussian_filter(memory.astype(np.float32), look.relief_blur))
+    light = 0.5 + look.relief * (gx + gy) / math.sqrt(2)
+    if sweep is not None:
+        h, w = memory.shape
+        yy, xx = np.mgrid[0:h, 0:w]
+        d = (xx / w + yy / h) / 2 - sweep
+        light = light + look.glint * np.exp(-((d / look.glint_width) ** 2))
+    return np.clip(light, 0, 1).astype(np.float32)
+
+
+@app.function
+def edge_step(f, look=None):
+    """Memory -> how much accent: a smoothstep between look.accent_edge, so a
+    seam has an edge and not a glow."""
+    lo, hi = (look or Look()).accent_edge
+    u = np.clip((f - lo) / (hi - lo), 0, 1)
+    return u * u * (3 - 2 * u)
 
 
 @app.function
@@ -807,12 +1012,19 @@ def dot_wobble(lu, lv, look, time):
 
 
 @app.function
-def paint(coverage, palette, accent=None):
+def paint(coverage, palette, accent=None, light=None):
     """Coverage -> RGB image, ink on the palette's ground. `accent` (0..1 per
-    pixel, optional): how far each dot's colour goes to the palette's accent."""
+    pixel, optional): how far each dot's colour goes to the palette's accent.
+    `light` (0..1 per pixel, optional): the accent from its shade to its
+    shine, 0.5 being the plain accent (see gold_relief)."""
     bg, fg = hex_rgb(palette["bg"]), hex_rgb(palette["ink"])
     if accent is not None:
-        fg = fg + (hex_rgb(palette["accent"]) - fg) * np.asarray(accent)[..., None]
+        gold = hex_rgb(palette["accent"])
+        if light is not None:
+            k = 2 * np.asarray(light)[..., None] - 1  # -1 shade, 0 plain, 1 shine
+            gold = gold * (1 - 0.4 * np.clip(-k, 0, 1))
+            gold = gold + (255 - gold) * 0.7 * np.clip(k, 0, 1)
+        fg = fg + (gold - fg) * np.asarray(accent)[..., None]
     rgb = bg + (fg - bg) * coverage[..., None]
     return Image.fromarray(np.round(rgb).astype(np.uint8), "RGB")
 
@@ -822,10 +1034,7 @@ def accent_of(memory, width, height, look=None):
     """How much each pixel's dot takes the accent colour: the memory grid at
     every pixel, through a smoothstep between look.accent_edge, so a seam
     has an edge and not a glow."""
-    look = look or Look()
-    lo, hi = look.accent_edge
-    u = np.clip((grid_field(memory, width, height, look) - lo) / (hi - lo), 0, 1)
-    return u * u * (3 - 2 * u)
+    return edge_step(grid_field(memory, width, height, look), look)
 
 
 @app.function
@@ -871,6 +1080,60 @@ def halftone(ink, width, height, palette=PAPER, look=None, signature=SIGNATURE, 
     gold = None if memory is None else accent_of(memory, width, height, look)
     img = paint(halftone_coverage(ink, width, height, look), palette, gold)
     return sign(img, palette, look, signature)
+
+
+@app.function
+def cell_dots(ink, alive, memory, width, height, palette, dots=None, fill=0.86, view=None):
+    """The cells themselves as a picture, (height, width, 3) in 0..255: one
+    dot for each living cell, nothing else. Its ink picks size and colour,
+    its memory turns it to the accent (see Dots). `view` moves the camera."""
+    dots, view = dots or Dots(), view or View()
+    h, w = ink.shape
+    t = np.clip(ink, 0, 1)
+    mid = (t - dots.light_to) / (dots.mid_to - dots.light_to)
+    deep = (t - dots.mid_to) / (1 - dots.mid_to)
+    kind = np.where(t <= dots.light_to, 0, np.where(t <= dots.mid_to, 1, 2))
+    r = np.choose(
+        kind,
+        [
+            np.full(t.shape, dots.light),
+            dots.mid[0] + (dots.mid[1] - dots.mid[0]) * mid,
+            dots.dark[0] + (dots.dark[1] - dots.dark[0]) * deep,
+        ],
+    )
+    if memory is not None:
+        gold = memory > dots.gold
+        kind, r = np.where(gold, 3, kind), np.where(gold, dots.accent, r)
+    r = np.where(alive > dots.alive, r, 0.0)
+    cols = np.stack([hex_rgb(palette[k]) for k in ("light", "mid", "dark", "accent")])
+    px = fill * min(width, height) / max(h, w) * view.zoom  # a cell's side
+    fx, fy = view.focus or (w / 2, h / 2)
+    x = (np.arange(width) + 0.5 - view.at[0] * width) / px + fx
+    y = (np.arange(height) + 0.5 - view.at[1] * height) / px + fy
+    i, j = np.floor(y).astype(int), np.floor(x).astype(int)
+    seen = ((i >= 0) & (i < h))[:, None] & ((j >= 0) & (j < w))[None, :]
+    at = np.ix_(np.clip(i, 0, h - 1), np.clip(j, 0, w - 1))
+    dist = np.hypot((y - i - 0.5)[:, None], (x - j - 0.5)[None, :])
+    cov = np.clip((r[at] - dist) * px + 0.5, 0, 1) * (r[at] > 0) * seen
+    bg = hex_rgb(palette["bg"])
+    return bg + (cols[kind[at]] - bg) * cov[..., None]
+
+
+@app.function
+def cells_sheet(states, labels, tile, cols, palette, dots=None, look=None, signature=SIGNATURE):
+    """contact_sheet for cell_dots: `states` are (ink, alive, memory)."""
+    look = look or Look()
+    sheet = Image.new("RGB", (cols * tile, math.ceil(len(states) / cols) * tile), palette["bg"])
+    font, band = mono_font(look.label_size * tile), round(look.label_band * tile)
+    draw = ImageDraw.Draw(sheet)
+    for k, ((ink, alive, mem), label) in enumerate(zip(states, labels, strict=True)):
+        x, y = (k % cols) * tile, (k // cols) * tile
+        art = cell_dots(ink, alive, mem, tile, tile - band, palette, dots, fill=1.0)
+        sheet.paste(Image.fromarray(np.round(art).astype(np.uint8)), (x, y + band))
+        draw.text(
+            (x + tile / 2, y + band * 0.75), label, font=font, fill=palette["ink"], anchor="ms"
+        )
+    return sign(sheet, palette, look, signature)
 
 
 @app.function
