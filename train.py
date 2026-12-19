@@ -66,6 +66,12 @@ class Train:
     eval_after: int = 2000  # steps after it: regrowth, then does it stay?
     eval_every: int = 10  # error recorded every this many steps
     grad_eps: float = 1e-8  # per-layer gradient normalisation: g / (|g| + eps)
+    seed_weight: float = 0.0  # weight of seed_loss: a seed must live through its first steps
+    seed_steps: int = 16  # how many steps that is
+    seed_batch: int = 8  # seeds it watches per optimiser step
+    seed_alive: float = 0.5  # what its strongest cell must keep in the alive channel
+    blown: float = 10.0  # a state with a higher loss has exploded: back to the seed, no update
+    max_blown: int = 50  # this many skipped updates in a row: the run is lost, stop
     log_every: int = 50
     save_every: int = 500
     threads: int = 8  # CPU threads (not all cores: long runs at 100% are unkind to the PC)
@@ -119,11 +125,16 @@ class NCA(nn.Module):
         a = F.max_pool2d(s[..., ALIVE].unsqueeze(1), 3, stride=1, padding=1)[:, 0]
         return a > self.arch.alive_threshold
 
-    def forward(self, s, mask):
-        """One step. mask (B, H, W) bool: the cells that fire."""
-        pre = self.alive(s)
+    def update(self, s, mask):
+        """The step before anything dies. mask (B, H, W) bool: the cells that fire."""
         h = torch.relu(self.perceive(s) @ self.w1 + self.b1)
-        s = s + (h @ self.w2) * mask.unsqueeze(-1).to(s.dtype)
+        return s + (h @ self.w2) * mask.unsqueeze(-1).to(s.dtype)
+
+    def forward(self, s, mask):
+        """One step: update, then cells with no living neighbour, before or
+        after, are emptied."""
+        pre = self.alive(s)
+        s = self.update(s, mask)
         life = pre & self.alive(s)
         return s * life.unsqueeze(-1).to(s.dtype)
 
@@ -140,6 +151,25 @@ def seed_check(model, seed, cfg, gen, dev):
     for _ in range(cfg.steps[1]):
         s = model(s, torch.rand(s.shape[:3], generator=gen, device=dev) < model.arch.fire_rate)
     return int(((s[..., ALIVE] > model.arch.alive_threshold).sum((1, 2)) > 9).sum())
+
+
+def seed_loss(model, cfg, gen, dev):
+    """How far fresh seeds fall below cfg.seed_alive in their first steps.
+    A dead seed is all zeros and gives no gradient, so once seeds die the main
+    loss cannot bring them back and only the old states of the pool are
+    trained. This looks at the alive channel before the dead are emptied, on a
+    grid just large enough for the steps; it is zero while seeds are well."""
+    size = 2 * cfg.seed_steps + 3
+    s = torch.from_numpy(seed_state(size, model.arch)).to(dev).repeat(cfg.seed_batch, 1, 1, 1)
+    total = 0.0
+    for _ in range(cfg.seed_steps):
+        pre = model.alive(s)
+        mask = torch.rand(s.shape[:3], generator=gen, device=dev) < model.arch.fire_rate
+        s = model.update(s, mask)
+        strongest = s[..., ALIVE].masked_fill(~pre, 0.0).amax((1, 2))
+        total = total + (F.relu(cfg.seed_alive - strongest) * pre.any(-1).any(-1)).mean()
+        s = s * (pre & model.alive(s)).unsqueeze(-1).to(s.dtype)
+    return total / cfg.seed_steps
 
 
 def train_config(entry, profile="cpu", **knobs):
@@ -196,7 +226,7 @@ def train(slug, entry, cfg, run_dir, log=print):
         "signal": asdict(signal),
         "train": asdict(cfg),
     }
-    losses = []
+    losses, skipped = [], 0
     t0 = time.time()
 
     def per_sample(x, mem):
@@ -224,19 +254,36 @@ def train(slug, entry, cfg, run_dir, log=print):
         for _ in range(n):
             mask = torch.rand(s.shape[:3], generator=gen, device=dev) < arch.fire_rate
             s = model(s, mask)
-        loss = per_sample(s, mem).mean()
-        opt.zero_grad()
-        loss.backward()
-        with torch.no_grad():
-            for p in model.parameters():
-                p.grad /= p.grad.norm() + cfg.grad_eps
-        opt.step()
+        each = per_sample(s, mem)
+        loss = each.mean()
+        if cfg.seed_weight:
+            loss = loss + cfg.seed_weight * seed_loss(model, cfg, gen, dev)
+        fine = each.detach() < cfg.blown  # False for nan too
+        update = bool(fine.all())
+        if update:
+            opt.zero_grad()
+            loss.backward()
+            with torch.no_grad():
+                norms = [p.grad.norm() for p in model.parameters()]
+                update = bool(torch.isfinite(torch.stack(norms)).all())
+                if update:
+                    for p, norm in zip(model.parameters(), norms, strict=True):
+                        p.grad /= norm + cfg.grad_eps
+                    opt.step()
         sched.step()
-        pool[idx], pool_mem[idx] = s.detach(), mem
-        losses.append(loss.item())
+        s = s.detach()
+        s[~fine], mem[~fine] = seed, 0
+        pool[idx], pool_mem[idx] = s, mem
+        skipped = 0 if update else skipped + 1
+        if skipped >= cfg.max_blown:
+            raise RuntimeError(f"step {it}: the states explode at every step, run stopped")
+        losses.append(loss.item() if update else float("nan"))
         if it % cfg.log_every == 0 or it == cfg.iters:
-            recent = float(np.mean(losses[-cfg.log_every :]))
-            log(f"{it:6d}  loss {recent:.5f}  {time.time() - t0:7.1f}s")
+            recent = np.array(losses[-cfg.log_every :])
+            lost = int(np.isnan(recent).sum())
+            mean = float(np.nanmean(recent)) if lost < len(recent) else float("nan")
+            note = f"  ({lost} exploded, skipped)" if lost else ""
+            log(f"{it:6d}  loss {mean:.5f}  {time.time() - t0:7.1f}s{note}")
         if it % cfg.save_every == 0 or it == cfg.iters:
             grown = seed_check(model, seed_np, cfg, gen, dev)
             log(f"        seeds that grow: {grown}/{cfg.check_seeds}")
@@ -244,6 +291,8 @@ def train(slug, entry, cfg, run_dir, log=print):
             (run_dir / "loss.csv").write_text(
                 "iter,loss\n" + "".join(f"{i + 1},{v:.6g}\n" for i, v in enumerate(losses))
             )
+            if grown == 0 and cfg.damage_after <= it < cfg.iters:
+                raise RuntimeError(f"step {it}: no seed grows and the wounds start, run stopped")
     seconds = time.time() - t0
     log(f"trained in {seconds:.0f}s, {1000 * seconds / cfg.iters:.0f}s per 1k steps")
     report = evaluate(

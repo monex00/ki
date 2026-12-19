@@ -30,7 +30,7 @@ from ki import (
     step,
     wound,
 )
-from train import NCA, Train, train
+from train import NCA, Train, seed_loss, train
 
 PERCEPTIONS = ["sobel", "isotropic"]
 
@@ -233,3 +233,49 @@ def test_fracture_is_a_thin_broken_line():
     d = Damage(kinds=("fracture",), width=(0.012, 0.02))
     rng = np.random.default_rng(0)
     assert all(random_wound(128, rng, d).any() for _ in range(5))
+
+
+def test_seed_loss_pulls_a_dying_seed_back():
+    """Zero while seeds are well; when they die in their first steps, where
+    the main loss has no gradient left, it has one, and following it they live."""
+    arch = Arch(hidden=32)
+    cfg = Train(seed_steps=8)
+    w = init_weights(arch, np.random.default_rng(0))
+    gen = torch.Generator().manual_seed(0)
+    model = NCA(arch, w)  # a fresh rule changes nothing: the seed stays at 1
+    assert seed_loss(model, cfg, gen, "cpu").item() == 0
+    rng = np.random.default_rng(1)
+    w["w2"] = (0.02 * rng.standard_normal(w["w2"].shape)).astype(np.float32)
+    w["w2"][:, ALIVE] = -0.1  # every firing cell loses life
+    model = NCA(arch, w)
+
+    def living():
+        s = torch.from_numpy(seed_state(19, arch)).repeat(16, 1, 1, 1)
+        with torch.no_grad():
+            for _ in range(8):
+                s = model(s, torch.rand(s.shape[:3], generator=gen) < arch.fire_rate)
+        return int((s[..., ALIVE] > arch.alive_threshold).any(-1).any(-1).sum())
+
+    assert living() == 0
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+    for _ in range(60):
+        opt.zero_grad()
+        seed_loss(model, cfg, gen, "cpu").backward()
+        opt.step()
+    assert living() >= 14
+
+
+def test_training_survives_an_exploded_state_and_stops_a_lost_run(tmp_path):
+    entry = {"slug": "t", "target": "disc", "grid": 16, "arch": {"hidden": 32}}
+    cfg = Train(
+        iters=6, batch=4, pool=8, steps=(4, 6), save_every=6, threads=2,
+        eval_seeds=2, eval_grow=5, eval_after=20, eval_every=5,
+    )  # fmt: skip
+    # every state counts as exploded: no update ever, and the run says so
+    with pytest.raises(RuntimeError, match="explode"):
+        train("t", entry, replace(cfg, blown=0.0, max_blown=3), tmp_path / "a", log=lambda *_: None)
+    # the same, allowed to go on: the weights are never poisoned
+    w, losses = train(
+        "t", entry, replace(cfg, blown=0.0, max_blown=99), tmp_path / "b", log=lambda *_: None
+    )
+    assert np.isnan(losses).all() and all(np.isfinite(v).all() for v in w.values())
