@@ -145,3 +145,8 @@ def test_story_draws_every_beat_and_loops():
         tale.state("end", length, length, end + length)[0], tale.cracked(0, 0.0, 0.0)[0]
     )
     assert tale.caption(0) == tale.caption(end + length) == "A"
+    # opening on the growth: the same frames, turned
+    late = Tale(replace(story, begin="grow"), w, arch, 16, Signal(kind="memory"), PAPER, Look())
+    at = round({b: s for b, s, _ in beats}["grow"] * story.fps)
+    np.testing.assert_array_equal(late.frame(0), tale.frame(at))
+    np.testing.assert_array_equal(late.frame(late.frames - at), tale.frame(0))

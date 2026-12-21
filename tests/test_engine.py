@@ -279,3 +279,20 @@ def test_training_survives_an_exploded_state_and_stops_a_lost_run(tmp_path):
         "t", entry, replace(cfg, blown=0.0, max_blown=99), tmp_path / "b", log=lambda *_: None
     )
     assert np.isnan(losses).all() and all(np.isfinite(v).all() for v in w.values())
+
+
+def test_memory_seam_is_the_edge_of_what_is_left():
+    alive = np.zeros((20, 20), np.float32)
+    alive[4:16, 4:16] = 1
+    half = np.zeros((20, 20), bool)
+    half[:, 10:] = True  # the right half of the form goes
+    whole = memory_target(np.zeros_like(alive), half, alive, Signal(kind="memory", band=0.5))
+    seam = memory_target(np.zeros_like(alive), half, alive, Signal(kind="memory", band=0.5, seam=2))
+    assert (whole[4:16, 10:16] > 0.5).all()  # without a seam: the whole wound
+    assert (seam[4:16, 10:12] > 0.5).all() and (seam[4:16, 13:] < 0.1).all()  # with: two cells
+    crack = np.zeros((20, 20), bool)
+    crack[4:16, 9:11] = True  # a thin wound is all seam
+    np.testing.assert_allclose(
+        memory_target(np.zeros_like(alive), crack, alive, Signal(kind="memory", band=0.5, seam=2)),
+        memory_target(np.zeros_like(alive), crack, alive, Signal(kind="memory", band=0.5)),
+    )

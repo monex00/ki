@@ -11,6 +11,7 @@ from ki import (
     Dots,
     Look,
     Target,
+    View,
     cell_dots,
     cells_sheet,
     contact_sheet,
@@ -105,3 +106,21 @@ def test_pieces_resolve():
         assert tgt.size == entry.get("grid", Target().size), slug
     with pytest.raises(ValueError):
         resolve(Look, {"colour": "red"})
+
+
+def test_cell_dots_camera_keeps_the_cells_around_the_focus():
+    ink = np.zeros((9, 9), np.float32)
+    alive = np.ones((9, 9), np.float32)
+    bg = hex_rgb(POP["bg"])
+
+    def drawn(view):  # which cells have a dot, at 20 px a cell
+        px = cell_dots(ink, alive, None, 180, 180, POP, fill=1.0, view=view)
+        return np.abs(px[10::20, 10::20] - bg).sum(-1) > 0
+
+    assert drawn(View()).all()
+    one = drawn(View(focus=(4.5, 4.5), far=0.0, near=0.0))
+    assert one[4, 4] and one.sum() == 1
+    nine = drawn(View(focus=(4.5, 4.5), far=0.0))
+    assert nine[3:6, 3:6].all() and nine.sum() == 9
+    band = drawn(View(window=(0.3, 0.7, 0.05)))  # rows 3 to 5 lie inside
+    assert band[3:6].all() and not band[:2].any() and not band[7:].any()

@@ -520,6 +520,7 @@ class Story(Frame):
     ease: float = 2.0  # step = n * u**ease: slow at first, when most happens
     grow_ease: float = 2.6  # the same for the growth: the camera is back before it fills up
     glint: float = 1.0  # a light passes over the gold when a crack has healed: how long
+    begin: str = ""  # the beat the reel opens on ("grow": the seed); it loops, so the order stays
 
 
 def story_beats(story):
@@ -542,12 +543,21 @@ def story_frames(story):
     return round((start + length) * story.fps)
 
 
-def seam_cell(ink, memory, look):
-    """The cell (x, y) the camera goes to: on the seam, with both gold and
-    ink among its neighbours, the nearest to the middle of the grid."""
-    gold = edge_step(memory, look) > 0.5
+def story_begin(story):
+    """Seconds into the beats where the reel's first frame is: the beat's
+    start, on a whole frame."""
+    if not story.begin:
+        return 0.0
+    start = next(start for name, start, _ in story_beats(story) if name == story.begin)
+    return round(start * story.fps) / story.fps
+
+
+def seam_cell(ink, gold, full):
+    """The cell (x, y) the camera goes to: on the seam (`gold`), with both
+    gold and the form (`full`, all around it) among its neighbours, the
+    nearest to the middle of the grid."""
     share = ndimage.uniform_filter(gold.astype(np.float32), 3)
-    full = ndimage.minimum_filter(ink, 3) > 0.6
+    full = ndimage.minimum_filter(full.astype(np.float32), 3) > 0.5
     ok = gold & full & (share > 0.4) & (share < 0.8)
     ok = ok if ok.any() else gold if gold.any() else ink >= ink.max()
     y, x = np.nonzero(ok)
@@ -557,20 +567,25 @@ def seam_cell(ink, memory, look):
 
 
 class Tale:
-    """A Story on a piece's weights: its states, then any frame of it."""
+    """A Story on a piece's weights: its states, then any frame of it. A
+    state is (ink, alive, memory). With a POP palette the cells themselves are
+    drawn (cell_dots, `dots`), otherwise the halftone with a raised seam."""
 
-    def __init__(self, story, w, arch, size, signal, palette, look):
+    def __init__(self, story, w, arch, size, signal, palette, look, dots=None):
         self.story, self.palette, self.size = story, palette, size
+        self.pop, self.dots, self.seed_ink = "mid" in palette, dots or Dots(), arch.seed_ink
         self.beats = story_beats(story)
         self.frames = story_frames(story)
+        self.begin = story_begin(story)
         at = {name: start for name, start, _ in self.beats}
         self.looking = at["hold"]  # from here the cells live on their own clock
         live = math.ceil((at["one"] + story.one - at["hold"]) * story.live_hz) + 1
         rest = [story.heal_steps] * len(story.cuts)
         rest[-1] += live
         self.cuts = [dict(c) for c in story.cuts]
-        runs = run_cuts(w, arch, size, story.grow_steps, self.cuts, rest, signal, story.seed)
-        self.growth, self.healing = runs[0][..., 0], runs[1:]
+        kept = (INK, ALIVE, MEMORY)
+        runs = run_cuts(w, arch, size, story.grow_steps, self.cuts, rest, signal, story.seed, kept)
+        self.growth, self.healing = runs[0], runs[1:]
         # only the band the dots live in is drawn
         self.band = tuple(round(v * story.height) for v in story.window[:2])
         self.look = replace(
@@ -586,10 +601,14 @@ class Tale:
             along, run = cut_path(size, c["center"], a, c.get("wiggle", 0.0), c.get("hand", 0))
             run = run if math.cos(a) >= 0 else -run  # a crack runs downwards
             gone = wound(size, **c)
-            on = run[gone & (self.growth[-1] > look.min_ink)]
+            ink, alive, _ = np.moveaxis(self.growth[-1], -1, 0)
+            on = run[gone & (alive > self.dots.alive if self.pop else ink > look.min_ink)]
             self.paths.append((a, along, run, gone, on.min(), on.max()))
-        last = self.healing[-1][story.heal_steps]
-        self.cell = seam_cell(last[..., 0], last[..., 1], look)
+        ink, alive, mem = np.moveaxis(self.healing[-1][story.heal_steps], -1, 0)
+        if self.pop:
+            self.cell = seam_cell(ink, mem > self.dots.gold, alive > self.dots.alive)
+        else:
+            self.cell = seam_cell(ink, edge_step(mem, look) > 0.5, ink > 0.6)
         self.texts = {
             c: text_layer(story, c, palette) for c in {"", *story.captions.values()}
         }  # fmt: skip
@@ -615,24 +634,24 @@ class Tale:
         return (1 - (x - int(x))) * states[i] + (x - int(x)) * states[j]
 
     def grown(self):
-        ink = self.growth[-1]
-        return ink, np.zeros_like(ink)
+        ink, alive, _ = np.moveaxis(self.growth[-1], -1, 0)
+        return ink, alive, np.zeros_like(ink)
 
     def cracked(self, i, done, gap):
         """Before cut i heals: the crack run up to `done` (0..1), the sides
         `gap` cells from their place."""
         a, along, run, gone, first, last = self.paths[i]
         if i == 0:
-            ink, mem = self.grown()
+            state = self.grown()
         else:
-            ink, mem = np.moveaxis(self.healing[i - 1][self.story.heal_steps], -1, 0)
+            state = np.moveaxis(self.healing[i - 1][self.story.heal_steps], -1, 0)
         soft = self.story.front
         tip = first - soft + (last - first + 2 * soft) * done
         left = 1 - gone * np.clip((tip - run) / soft + 0.5, 0, 1)
-        return [pull_apart(g * left, along, a, gap) for g in (ink, mem)]
+        return [pull_apart(g * left, along, a, gap) for g in state]
 
     def state(self, name, tb, length, t):
-        """(ink, memory) to draw."""
+        """(ink, alive, memory) to draw."""
         story = self.story
         u = tb / length if length else 1.0
         if name[-1].isdigit():
@@ -650,16 +669,18 @@ class Tale:
             ]
         if name in ("grow", "end"):
             x = story.grow_steps * (u**story.grow_ease if name == "grow" else 1.0)
-            ink = self.between(self.growth, x)
-            c = self.size // 2  # the seed has no ink: it is drawn, until its neighbours have some
-            ink[c, c] = max(ink[c, c], 1 - x / story.heal_steps)
-            return ink, np.zeros_like(ink)
+            ink, alive, _ = np.moveaxis(self.between(self.growth, x), -1, 0)
+            if not self.pop:  # the seed has no ink: it is drawn, until its neighbours have some
+                c = self.size // 2
+                ink[c, c] = max(ink[c, c], 1 - x / story.heal_steps)
+            return ink, alive, np.zeros_like(ink)
         x = story.heal_steps + (t - self.looking) * story.live_hz
-        ink, mem = np.moveaxis(self.between(self.healing[-1], x), -1, 0)
-        if name == "one":  # any cell could be the seed: the gold leaves it
+        ink, alive, mem = np.moveaxis(self.between(self.healing[-1], x), -1, 0)
+        if name == "one":  # any cell could be the seed: it becomes one, the gold leaves it
             e = float(ease_inout(u))
-            ink, mem = ink + (1 - ink) * e, mem * (1 - e)
-        return ink, mem
+            seed = self.seed_ink if self.pop else 1.0
+            ink, mem = ink + (seed - ink) * e, mem * (1 - e)
+        return ink, alive, mem
 
     def view(self, name, tb, length):
         story, n = self.story, self.size
@@ -706,18 +727,20 @@ class Tale:
     def picture(self, t):
         """The band the dots live in, `t` seconds into the reel."""
         name, tb, length = self.beat_at(t)
-        ink, mem = self.state(name, tb, length, t)
-        light = gold_relief(mem, self.look, self.sweep(name, tb, length))
+        ink, alive, mem = self.state(name, tb, length, t)
         W, H = self.story.width, self.band[1] - self.band[0]
-        cov, (m, light) = halftone_dots(
-            ink, W, H, self.look, t, (mem, light), self.view(name, tb, length)
-        )
+        view = self.view(name, tb, length)
+        if self.pop:
+            fill = self.look.fill
+            return cell_dots(ink, alive, mem, W, H, self.palette, self.dots, fill, view)
+        light = gold_relief(mem, self.look, self.sweep(name, tb, length))
+        cov, (m, light) = halftone_dots(ink, W, H, self.look, t, (mem, light), view)
         return np.asarray(paint(cov, self.palette, edge_step(m, self.look), light))
 
     def frame(self, k):
         """Frame k of the reel. The frame after the last is the first."""
         story = self.story
-        t = (k % self.frames) / story.fps
+        t = ((k % self.frames) / story.fps + self.begin) % (self.frames / story.fps)
         name, tb, _ = self.beat_at(t)
         times = [t]
         if name == "zoom" or (name == "grow" and tb < story.out):
@@ -748,10 +771,11 @@ def _tale_frame(k, small=1):
 
 def story_marks(story):
     """Frames worth a look: the first, every beat's middle, the last."""
-    n = story_frames(story)
-    ks = {0, n - 1} | {round((t + d / 2) * story.fps) for _, t, d in story_beats(story)}
+    n, begin = story_frames(story), story_begin(story)
+    times = [t + d / 2 for _, t, d in story_beats(story)]
     grow = next((t, d) for name, t, d in story_beats(story) if name == "grow")
-    ks |= {round((grow[0] + f * grow[1]) * story.fps) for f in (0.15, 0.3, 0.7)}
+    times += [grow[0] + f * grow[1] for f in (0.15, 0.3, 0.7)]
+    ks = {0, n - 1} | {round((t - begin) * story.fps) % n for t in times}
     return {k for k in ks if 0 <= k < n}
 
 
@@ -767,7 +791,9 @@ def render_story(slug, entry, pieces, draft, take=None, workers=10, stills=False
     look = resolve(Look, {**asdict(piece_params(p)[-1]), **entry.get("look", {})})
     w, arch, meta = load_weights(OUT / "runs" / run / "weights.npz")
     palette = PALETTES[p.get("palette", "paper")]
-    tale = Tale(story, w, arch, meta["target"]["size"], piece_signal(p), palette, look)
+    dots = resolve(Dots, {**p.get("dots", {}), **entry.get("dots", {})})
+    size = meta["target"]["size"]
+    tale = Tale(story, w, arch, size, piece_signal(p), palette, look, dots)
     stem = reel_stem(slug, story, draft, take)
     marks = story_marks(story)
     with ProcessPoolExecutor(workers, initializer=_take_tale, initargs=(tale,)) as pool:
@@ -778,6 +804,7 @@ def render_story(slug, entry, pieces, draft, take=None, workers=10, stills=False
             return None
         encode(story, pool.map(_tale_frame, range(tale.frames), chunksize=4), stem, marks)
     used = {"piece": piece, "run": run, "palette": p.get("palette"), "look": asdict(tale.look)}
+    used["dots"] = asdict(dots)
     return write_report(slug, story, stem, tale.frames, marks, **used, cell=tale.cell)
 
 

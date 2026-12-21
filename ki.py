@@ -28,7 +28,7 @@ with app.setup:
 
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont
-    from scipy.ndimage import gaussian_filter, map_coordinates
+    from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
 
     ROOT = Path(__file__).parent
     PIECES = ROOT / "pieces.toml"
@@ -122,6 +122,7 @@ class Signal:
     reach: int = 2  # the trigger: living cells within this many cells of the wound
     band: float = 1.0  # the memory's target: the wound, softened by this many cells
     weight: float = 1.0  # weight of the memory in the loss, against ink and alive
+    seam: float = 0.0  # >0: only the wound's cells this close (cells) to what is left remember it
 
 
 @app.class_definition
@@ -755,7 +756,12 @@ def cut(s, mask, arch=None, signal=None):
 def memory_target(before, mask, alive, signal):
     """Where the memory channel should end up after a cut: what it had to
     remember already, and now the wound too (softened by signal.band), only
-    where the form is."""
+    where the form is. With signal.seam a large wound (half the form) does
+    not turn all gold: only a seam along the edge of what is left."""
+    if signal.seam > 0:
+        left = (alive > 0.5) & ~mask
+        if left.any():
+            mask = mask & (distance_transform_edt(~left) <= signal.seam)
     soft = gaussian_filter(mask.astype(np.float32), signal.band)
     if soft.max() > 0:
         soft = soft / soft.max()
@@ -1086,7 +1092,9 @@ def halftone(ink, width, height, palette=PAPER, look=None, signature=SIGNATURE, 
 def cell_dots(ink, alive, memory, width, height, palette, dots=None, fill=0.86, view=None):
     """The cells themselves as a picture, (height, width, 3) in 0..255: one
     dot for each living cell, nothing else. Its ink picks size and colour,
-    its memory turns it to the accent (see Dots). `view` moves the camera."""
+    its memory turns it to the accent (see Dots). `view` moves the camera;
+    its near / far size the 8 cells around the focus / all the others, its
+    window shrinks the dots outside a band of the height."""
     dots, view = dots or Dots(), view or View()
     h, w = ink.shape
     t = np.clip(ink, 0, 1)
@@ -1108,6 +1116,14 @@ def cell_dots(ink, alive, memory, width, height, palette, dots=None, fill=0.86, 
     cols = np.stack([hex_rgb(palette[k]) for k in ("light", "mid", "dark", "accent")])
     px = fill * min(width, height) / max(h, w) * view.zoom  # a cell's side
     fx, fy = view.focus or (w / 2, h / 2)
+    rows, columns = np.mgrid[0:h, 0:w]
+    if view.near != 1 or view.far != 1:
+        ring = np.maximum(np.abs(rows - math.floor(fy)), np.abs(columns - math.floor(fx)))
+        r = r * np.where(ring == 0, 1.0, np.where(ring == 1, view.near, view.far))
+    if view.window is not None:
+        top, bottom, soft = view.window
+        y = view.at[1] + (rows + 0.5 - fy) * px / height
+        r = r * np.clip(np.minimum(y - top, bottom - y) / soft, 0, 1)
     x = (np.arange(width) + 0.5 - view.at[0] * width) / px + fx
     y = (np.arange(height) + 0.5 - view.at[1] * height) / px + fy
     i, j = np.floor(y).astype(int), np.floor(x).astype(int)
