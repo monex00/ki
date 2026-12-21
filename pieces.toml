@@ -6,7 +6,8 @@
 # target_b : the form it regrows as after a cut (signal = "transform")
 # signal   : "none" (plain regrowth), "transform", "memory", "repeat", "prune"
 # palette  : "paper" or "night"
-# status   : "candidate" until the author picks it, "test" for engine checks
+# status   : "candidate" until the author picks it, "test" for engine checks,
+#            "dropped" when it did not work out (kept: the code and the reasons)
 # grid     : grid side in cells (default Target.size)
 # arch, target_opts, damage, script, look, train
 #          : tables of overrides of the Arch, Target, Damage, Script, Look,
@@ -78,7 +79,7 @@ damage = { kinds = ["fracture", "fracture", "fracture", "disc"], width = [0.012,
 # the form reaches 58 cells from the seed: more rule steps per training step
 # and wounds only once there is a heart to wound. With the default lr and no seed loss
 # the seeds die out after ~500 steps and only old blobs are trained
-train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0, overflow = 1.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
 script = { grow = 400, cut = "fracture", angle = 30, width = 0.0155, seed = 3, regrow = 300 }
 
 [[piece]]
@@ -87,7 +88,7 @@ title = "Heart, half"
 target = "image:heart.png"
 signal = "memory"
 palette = "pop"
-status = "candidate"
+status = "dropped"  # 2026-12-21: two molab runs exploded (D037); the crack heart stays
 grid = 128
 target_opts = { margin = 0.05 }
 arch = { signal = 2, channels = 32, hidden = 512 }
@@ -95,7 +96,7 @@ arch = { signal = 2, channels = 32, hidden = 512 }
 # seam along the cut, two cells (signal seam), not the whole half
 signal_opts = { band = 0.5, seam = 2.0 }
 damage = { kinds = ["half", "half", "fracture", "disc"], width = [0.012, 0.02], radius = [0.03, 0.08] }
-train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0, overflow = 1.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
 script = { grow = 400, cut = "half", angle = 0, seed = 3, regrow = 300 }
 
 [[piece]]
@@ -115,7 +116,7 @@ signal_opts = { band = 1.0 }
 damage = { kinds = ["half", "half", "half", "disc"], radius = [0.08, 0.15] }
 # no gold: the skull is what it remembers
 dots = { gold = 9.0 }
-train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0, overflow = 1.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
 script = { grow = 400, cut = "half", angle = 0, seed = 3, regrow = 300 }
 
 [[piece]]
@@ -215,8 +216,8 @@ end = "Break it."
 
 [[reel]]
 slug = "heart-half-reel"
+# dropped with its piece (D037): the half-cut scene stays in render.py, tested
 pieces = ["heart-half"]
-# the cracks' weights until heart-half is trained: the cut is right, the regrowth not
 runs = ["heart-sobel-8000-s0-5d9d2fc"]
 
 [reel.story]
