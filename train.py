@@ -72,6 +72,8 @@ class Train:
     seed_steps: int = 16  # how many steps that is
     seed_batch: int = 8  # seeds it watches per optimiser step
     seed_alive: float = 0.5  # what its strongest cell must keep in the alive channel
+    overflow: float = 0.0  # weight of the loss on channel values beyond +-state_max
+    state_max: float = 1.0  # (keeps long-lived states bounded: big cuts let them explode)
     blown: float = 10.0  # a state with a higher loss has exploded: back to the seed, no update
     max_blown: int = 50  # this many skipped updates in a row: the run is lost, stop
     log_every: int = 50
@@ -266,6 +268,8 @@ def train(slug, entry, cfg, run_dir, log=print):
         loss = each.mean()
         if cfg.seed_weight:
             loss = loss + cfg.seed_weight * seed_loss(model, cfg, gen, dev)
+        if cfg.overflow:
+            loss = loss + cfg.overflow * overflow_loss(s, cfg.state_max)
         fine = each.detach() < cfg.blown  # False for nan too
         update = bool(fine.all())
         if update:
@@ -294,7 +298,8 @@ def train(slug, entry, cfg, run_dir, log=print):
             log(f"{it:6d}  loss {mean:.5f}  {time.time() - t0:7.1f}s{note}")
         if it % cfg.save_every == 0 or it == cfg.iters:
             grown = seed_check(model, seed_np, cfg, gen, dev)
-            log(f"        seeds that grow: {grown}/{cfg.check_seeds}")
+            top = float(pool.abs().amax())
+            log(f"        seeds that grow: {grown}/{cfg.check_seeds}, states up to {top:.1f}")
             save_weights(run_dir / "weights.npz", model.weights(), arch, **meta, iters=it)
             (run_dir / "loss.csv").write_text(
                 "iter,loss\n" + "".join(f"{i + 1},{v:.6g}\n" for i, v in enumerate(losses))
@@ -312,6 +317,13 @@ def train(slug, entry, cfg, run_dir, log=print):
     plot_eval(report, run_dir / "eval.png", title=slug)
     log(eval_summary(report))
     return model.weights(), losses
+
+
+def overflow_loss(s, bound):
+    """How far the channel values go beyond +-bound, on average: zero for a
+    state that keeps within it. States that drift out after big cuts are the
+    ones that later explode."""
+    return (s - s.clamp(-bound, bound)).abs().mean()
 
 
 def wanted(target, target_b, mem):

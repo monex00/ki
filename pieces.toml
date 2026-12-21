@@ -78,7 +78,7 @@ damage = { kinds = ["fracture", "fracture", "fracture", "disc"], width = [0.012,
 # the form reaches 58 cells from the seed: more rule steps per training step
 # and wounds only once there is a heart to wound. With the default lr and no seed loss
 # the seeds die out after ~500 steps and only old blobs are trained
-train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0, overflow = 1.0 }
 script = { grow = 400, cut = "fracture", angle = 30, width = 0.0155, seed = 3, regrow = 300 }
 
 [[piece]]
@@ -95,7 +95,7 @@ arch = { signal = 2, channels = 32, hidden = 512 }
 # seam along the cut, two cells (signal seam), not the whole half
 signal_opts = { band = 0.5, seam = 2.0 }
 damage = { kinds = ["half", "half", "fracture", "disc"], width = [0.012, 0.02], radius = [0.03, 0.08] }
-train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0, overflow = 1.0 }
 script = { grow = 400, cut = "half", angle = 0, seed = 3, regrow = 300 }
 
 [[piece]]
@@ -115,7 +115,7 @@ signal_opts = { band = 1.0 }
 damage = { kinds = ["half", "half", "half", "disc"], radius = [0.08, 0.15] }
 # no gold: the skull is what it remembers
 dots = { gold = 9.0 }
-train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0, overflow = 1.0 }
 script = { grow = 400, cut = "half", angle = 0, seed = 3, regrow = 300 }
 
 [[piece]]

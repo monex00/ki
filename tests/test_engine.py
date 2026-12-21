@@ -30,7 +30,7 @@ from ki import (
     step,
     wound,
 )
-from train import NCA, Train, seed_loss, train, wanted
+from train import NCA, Train, overflow_loss, seed_loss, train, wanted
 
 PERCEPTIONS = ["sobel", "isotropic"]
 
@@ -319,3 +319,16 @@ def test_second_target_where_the_memory_says_it_was_cut(tmp_path):
     assert all(np.isfinite(losses))
     ev = json.loads((tmp_path / "f" / "eval.json").read_text())
     assert np.isfinite(ev["median_error"]).all()
+
+
+def test_overflow_loss_is_zero_inside_and_pulls_back_outside():
+    s = torch.zeros(1, 4, 4, 8)
+    assert overflow_loss(s, 1.0) == 0
+    s[0, 0, 0, 3] = 5.0
+    s[0, 1, 1, 0] = -3.0
+    s.requires_grad_(True)
+    loss = overflow_loss(s, 1.0)
+    assert torch.isclose(loss, torch.tensor((4.0 + 2.0) / s.numel()))
+    loss.backward()
+    assert s.grad[0, 0, 0, 3] > 0 and s.grad[0, 1, 1, 0] < 0  # descent shrinks both
+    assert (s.grad[0, 2:] == 0).all()
