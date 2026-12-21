@@ -11,7 +11,11 @@ def test_pieces_load_with_required_fields():
     for slug, p in pieces.items():
         assert p["signal"] in SIGNALS, slug
         assert p["palette"] in set(PALETTES), slug
-        assert (p["signal"] == "transform") == ("target_b" in p), slug
+        # a transform needs the form it becomes; a memory may have one (where it was cut)
+        if p["signal"] == "transform":
+            assert "target_b" in p, slug
+        elif "target_b" in p:
+            assert p["signal"] == "memory", slug
 
 
 def test_palettes_are_two_tones_and_an_accent():
