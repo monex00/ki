@@ -49,6 +49,8 @@ def _(Path, mo, subprocess, sys):
         if (SRC / ".git").exists():
             subprocess.run(["git", "-C", str(SRC), "pull", "--ff-only", "-q"], check=True)
         else:
+            if SRC.exists():  # a copy without its git (a moved session): set aside, not deleted
+                SRC.rename(SRC.with_name(f"{SRC.name}-old-{len(list(SRC.parent.glob('*-old-*')))}"))
             subprocess.run(["git", "clone", "-q", "--depth", "1", REPO, str(SRC)], check=True)
     if str(SRC) not in sys.path:
         sys.path.insert(0, str(SRC))
