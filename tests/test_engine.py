@@ -30,7 +30,7 @@ from ki import (
     step,
     wound,
 )
-from train import NCA, Train, seed_loss, train
+from train import NCA, Train, seed_loss, train, wanted
 
 PERCEPTIONS = ["sobel", "isotropic"]
 
@@ -296,3 +296,26 @@ def test_memory_seam_is_the_edge_of_what_is_left():
         memory_target(np.zeros_like(alive), crack, alive, Signal(kind="memory", band=0.5, seam=2)),
         memory_target(np.zeros_like(alive), crack, alive, Signal(kind="memory", band=0.5)),
     )
+
+
+def test_second_target_where_the_memory_says_it_was_cut(tmp_path):
+    a = torch.zeros(4, 4, 2)
+    b = torch.ones(4, 4, 2)
+    mem = torch.zeros(2, 4, 4)
+    mem[1, :, 2:] = 1  # the second state was cut on its right half
+    want = wanted(a, b, mem)
+    assert want.shape == (2, 4, 4, 2)
+    assert (want[0] == 0).all() and (want[1, :, :2] == 0).all() and (want[1, :, 2:] == 1).all()
+    assert (wanted(a, None, mem) == 0).all()
+    entry = {
+        "slug": "f", "target": "disc", "target_b": "star", "grid": 16, "signal": "memory",
+        "arch": {"hidden": 32, "signal": 2}, "damage": {"kinds": ["half"]},
+    }  # fmt: skip
+    cfg = Train(
+        iters=4, batch=4, pool=8, steps=(4, 6), save_every=4, threads=2, damage_after=1,
+        eval_seeds=2, eval_grow=5, eval_after=20, eval_every=5,
+    )  # fmt: skip
+    _, losses = train("f", entry, cfg, tmp_path / "f", log=lambda *_: None)
+    assert all(np.isfinite(losses))
+    ev = json.loads((tmp_path / "f" / "eval.json").read_text())
+    assert np.isfinite(ev["median_error"]).all()

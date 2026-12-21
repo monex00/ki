@@ -99,6 +99,26 @@ train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at =
 script = { grow = 400, cut = "half", angle = 0, seed = 3, regrow = 300 }
 
 [[piece]]
+slug = "beethoven"
+title = "Beethoven, memento mori"
+target = "image:beethoven.png"
+# where the cells remember a cut they regrow as the skull beneath the face
+# (tools/make_beethoven.py: the skull laid on the face, eyes on the orbits)
+target_b = "image:beethoven_skull.png"
+signal = "memory"
+palette = "pop"
+status = "candidate"
+grid = 128
+target_opts = { margin = 0.05 }
+arch = { signal = 2, channels = 32, hidden = 512 }
+signal_opts = { band = 1.0 }
+damage = { kinds = ["half", "half", "half", "disc"], radius = [0.08, 0.15] }
+# no gold: the skull is what it remembers
+dots = { gold = 9.0 }
+train = { eval_grow = 400, steps = [96, 128], damage_after = 3000, lr_decay_at = 5500, lr = 1e-3, seed_weight = 1.0 }
+script = { grow = 400, cut = "half", angle = 0, seed = 3, regrow = 300 }
+
+[[piece]]
 slug = "snowflake-star"
 title = "Snowflake to star"
 target = "snowflake"
@@ -192,3 +212,36 @@ zoom = "No one drew the gold."
 thin = "Each cell only sees\nits neighbours."
 one = "It all grew\nfrom one cell."
 end = "Break it."
+
+[[reel]]
+slug = "heart-half-reel"
+pieces = ["heart-half"]
+# the cracks' weights until heart-half is trained: the cut is right, the regrowth not
+runs = ["heart-sobel-8000-s0-5d9d2fc"]
+
+[reel.story]
+grid = 0.87
+center = 0.507
+gap = 0.0
+grow_steps = 400
+begin = "grow"
+end = 1.5
+heal_steps = 200
+crack = [0.45, 0.4]
+apart = [0.7, 0.6]
+broken = [0.3, 0.25]
+heal = [3.0, 2.6]
+cuts = [
+    { kind = "half", center = [0.5, 0.5], angle = 0 },
+    { kind = "half", center = [0.5, 0.5], angle = 135 },
+]
+
+[reel.story.captions]
+crack1 = "Cut it in half."
+heal1 = "It grows back."
+crack2 = "Again."
+heal2 = "It remembers where."
+zoom = "No one drew the gold."
+thin = "Each cell only sees\nits neighbours."
+one = "It all grew\nfrom one cell."
+end = "Cut it in half."

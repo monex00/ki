@@ -11,6 +11,8 @@ steps, L2 on ink and alive against the target; a pool of states persists so
 the form learns to stay; the best states of each batch are wounded so it
 learns to regrow. With a "memory" signal (Kintsugi) every pooled state also
 carries where its memory channel should be: the wounds it has had so far.
+A memory piece with a `target_b` regrows as that where it remembers a wound
+and as `target` elsewhere (a face whose cut half comes back as a skull).
 """
 
 import argparse
@@ -190,6 +192,7 @@ def train(slug, entry, cfg, run_dir, log=print):
     if remembers and arch.signal < 2:
         raise ValueError("a memory signal needs arch.signal >= 2 (memory, trigger)")
     ink, alive = make_target(entry["target"], tgt_cfg)
+    after = make_target(entry["target_b"], tgt_cfg) if remembers and "target_b" in entry else None
     size = tgt_cfg.size
     dev = torch.device(cfg.device)
     if dev.type == "cpu":
@@ -201,6 +204,7 @@ def train(slug, entry, cfg, run_dir, log=print):
     opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, [cfg.lr_decay_at], cfg.lr_gamma)
     target = torch.from_numpy(np.stack([ink, alive], -1)).to(dev)
+    target_b = None if after is None else torch.from_numpy(np.stack(after, -1)).to(dev)
     seed_np = seed_state(size, arch)
     seed = torch.from_numpy(seed_np).to(dev)
     pool = seed.repeat(cfg.pool, 1, 1, 1)  # on the device: no copies per step
@@ -230,9 +234,13 @@ def train(slug, entry, cfg, run_dir, log=print):
     t0 = time.time()
 
     def per_sample(x, mem):
-        e = ((x[..., [INK, ALIVE]] - target) ** 2).mean((1, 2, 3))
+        want = wanted(target, target_b, mem)
+        e = ((x[..., [INK, ALIVE]] - want) ** 2).mean((1, 2, 3))
         if remembers:
-            e = e + signal.weight * ((x[..., MEMORY] - mem) ** 2).mean((1, 2))
+            d = (x[..., MEMORY] - mem) ** 2
+            if target_b is not None:  # where the second form has no cells, nothing to remember
+                d = d * (want[..., 1] > 0.5)
+            e = e + signal.weight * d.mean((1, 2))
         return e
 
     for it in range(1, cfg.iters + 1):
@@ -297,7 +305,7 @@ def train(slug, entry, cfg, run_dir, log=print):
     log(f"trained in {seconds:.0f}s, {1000 * seconds / cfg.iters:.0f}s per 1k steps")
     report = evaluate(
         model, seed_np, ink, alive, cfg, np.random.default_rng(cfg.seed + 1), dev,
-        damage=damage if remembers else None, signal=signal,
+        damage=damage if remembers else None, signal=signal, after=after,
     )  # fmt: skip
     report["train_seconds"] = seconds
     (run_dir / "eval.json").write_text(json.dumps(report, indent=2))
@@ -306,22 +314,37 @@ def train(slug, entry, cfg, run_dir, log=print):
     return model.weights(), losses
 
 
+def wanted(target, target_b, mem):
+    """(B, H, W, 2) ink and alive each state should have: `target`, or with
+    a second target, that where the memory `mem` (B, H, W) says it was cut."""
+    if target_b is None:
+        return target.expand(mem.shape[0], *target.shape)
+    m = mem.clamp(0, 1).unsqueeze(-1)
+    return target * (1 - m) + target_b * m
+
+
 @torch.no_grad()
-def evaluate(model, seed, ink, alive, cfg, rng, dev, damage=None, signal=None):
+def evaluate(model, seed, ink, alive, cfg, rng, dev, damage=None, signal=None, after=None):
     """The measures of a run, on cfg.eval_seeds seeds at once: grow
     cfg.eval_grow steps, cut half the form (a half-plane through the middle at
     a random angle), then run cfg.eval_after more steps. Error against the
     target every cfg.eval_every steps: how fast it regrows, and whether it
     stays (or explodes, or fades) for long after. With `damage` (memory
     pieces), one wound of the training kind each instead, through `signal`,
-    and the memory channel's error against the wound too."""
+    and the memory channel's error against the wound too. With `after` (ink,
+    alive of a second target), the error after the cut is against the mix
+    the memory asks for."""
     arch, n = model.arch, cfg.eval_seeds
     gen = torch.Generator(device=dev).manual_seed(int(rng.integers(2**31)))
     target = torch.from_numpy(np.stack([ink, alive], -1)).to(dev)
     size = seed.shape[0]
 
+    target_b = None if after is None else torch.from_numpy(np.stack(after, -1)).to(dev)
+    mem_t = None  # set at the cut
+
     def err(s):
-        return ((s[..., [INK, ALIVE]] - target) ** 2).mean((1, 2, 3)).cpu().numpy()
+        want = target if mem_t is None else wanted(target, target_b, mem_t)
+        return ((s[..., [INK, ALIVE]] - want) ** 2).mean((1, 2, 3)).cpu().numpy()
 
     def alive_n(s):
         return (s[..., ALIVE] > arch.alive_threshold).sum((1, 2)).cpu().numpy()

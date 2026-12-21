@@ -24,6 +24,11 @@ next state on the same weights.
 Growing Neural Cellular Automata, Mordvintsev, Randazzo, Niklasson, Levin,
 Distill (2020), https://distill.pub/2020/growing-ca/
 
+Images behind two targets, both public domain (`tools/make_beethoven.py`):
+Antoon Derkinderen, *Portret van Ludwig van Beethoven*, lithograph, 1902,
+Rijksmuseum RP-P-1944-2790 (CC0); Carl Ernest Bock, *Handbuch der Anatomie des
+Menschen*, Leipzig 1841, plate 1 (the skull).
+
 Fonts: Instrument Serif and IBM Plex Mono, SIL Open Font License 1.1
 (`fonts/OFL-*.txt`).
 

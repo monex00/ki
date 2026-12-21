@@ -6,8 +6,10 @@ from itertools import pairwise
 import numpy as np
 
 from ki import (
+    ALIVE,
     NIGHT,
     PAPER,
+    POP,
     Arch,
     Look,
     Script,
@@ -150,3 +152,27 @@ def test_story_draws_every_beat_and_loops():
     at = round({b: s for b, s, _ in beats}["grow"] * story.fps)
     np.testing.assert_array_equal(late.frame(0), tale.frame(at))
     np.testing.assert_array_equal(late.frame(late.frames - at), tale.frame(0))
+
+
+def test_story_cuts_a_half_off():
+    arch = Arch(signal=2)
+    w = random_weights(arch, np.random.default_rng(0))
+    story = Story(
+        width=108, height=192, fps=10, grow_steps=8, heal_steps=5, live_hz=3, gap=0.0,
+        cuts=({"kind": "half", "center": (0.5, 0.5), "angle": 0},),
+    )  # fmt: skip
+    tale = Tale(story, w, arch, 16, Signal(kind="memory"), POP, Look())
+    tale.growth[-1][3:13, 3:13, ALIVE] = 1.0  # a square form, as if grown
+    tale.paths = tale.cut_paths()
+    grown = tale.grown()[1] > 0.5
+    half = wound(16, "half", angle=0)
+    line = tale.halved(0, "crack", 1.0)[1] > 0.5
+    assert (line <= grown).all() and (grown & ~line).any() and (line & half).any()  # a thin line
+    moving = tale.halved(0, "apart", 0.5)[1] > 0.5
+    # half way: the half has moved off (5 cells), what stays has not
+    assert not moving[:, 8:13].any() and moving[3:13, 13:].any()
+    assert (moving[:, :8] == grown[:, :8]).all()
+    gone = tale.halved(0, "broken", 0.0)[1] > 0.5
+    assert not (gone & half).any() and (gone == (grown & ~half)).all()
+    for _, start, length in story_beats(story):
+        assert tale.frame(round((start + length / 2) * story.fps)).shape == (192, 108, 3)

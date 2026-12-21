@@ -521,6 +521,10 @@ class Story(Frame):
     grow_ease: float = 2.6  # the same for the growth: the camera is back before it fills up
     glint: float = 1.0  # a light passes over the gold when a crack has healed: how long
     begin: str = ""  # the beat the reel opens on ("grow": the seed); it loops, so the order stays
+    # a "half" cut: a line runs along its edge (crack), the half moves away and
+    # crumbles (apart), the rest waits (broken); the half's cells are drawn
+    drift_by: float = 10.0  # how far the half moves, cells
+    seam_width: float = 1.5  # the running line: the half's cells this close to the edge
 
 
 def story_beats(story):
@@ -595,15 +599,8 @@ class Tale:
             wobble_hz=story.wobble_hz,
             wobble_period=self.frames / story.fps,
         )
-        self.paths = []
-        for c in self.cuts:
-            a = math.radians(c["angle"])
-            along, run = cut_path(size, c["center"], a, c.get("wiggle", 0.0), c.get("hand", 0))
-            run = run if math.cos(a) >= 0 else -run  # a crack runs downwards
-            gone = wound(size, **c)
-            ink, alive, _ = np.moveaxis(self.growth[-1], -1, 0)
-            on = run[gone & (alive > self.dots.alive if self.pop else ink > look.min_ink)]
-            self.paths.append((a, along, run, gone, on.min(), on.max()))
+        self.look_in = look
+        self.paths = self.cut_paths()
         ink, alive, mem = np.moveaxis(self.healing[-1][story.heal_steps], -1, 0)
         if self.pop:
             self.cell = seam_cell(ink, mem > self.dots.gold, alive > self.dots.alive)
@@ -613,11 +610,26 @@ class Tale:
             c: text_layer(story, c, palette) for c in {"", *story.captions.values()}
         }  # fmt: skip
 
+    def cut_paths(self):
+        """Each cut: (angle, along, run, wound, where it starts and ends on the
+        grown form, along `run`)."""
+        paths, n = [], self.size
+        ink, alive, _ = np.moveaxis(self.growth[-1], -1, 0)
+        form = alive > self.dots.alive if self.pop else ink > self.look_in.min_ink
+        for c in self.cuts:
+            a = math.radians(c["angle"])
+            along, run = cut_path(n, c["center"], a, c.get("wiggle", 0.0), c.get("hand", 0))
+            run = run if math.cos(a) >= 0 else -run  # a crack runs downwards
+            gone = wound(n, **c)
+            on = run[gone & form]
+            paths.append((a, along, run, gone, on.min(), on.max()))
+        return paths
+
     def beat_at(self, t):
         for name, start, length in self.beats:
             if t < start + length - 1e-9:
                 break
-        return name, t - start, length
+        return name, max(t - start, 0.0), length  # a frame on a beat's start: rounding
 
     def caption(self, t):
         line = ""
@@ -650,12 +662,38 @@ class Tale:
         left = 1 - gone * np.clip((tip - run) / soft + 0.5, 0, 1)
         return [pull_apart(g * left, along, a, gap) for g in state]
 
+    def halved(self, i, what, u):
+        """Before half cut i heals: the line along its edge running (crack,
+        up to u), the half moving away and crumbling (apart, u), gone (broken)."""
+        story = self.story
+        a, along, run, gone, first, last = self.paths[i]
+        state = (
+            self.grown() if i == 0 else np.moveaxis(self.healing[i - 1][story.heal_steps], -1, 0)
+        )
+        if what == "crack":
+            line = gone & (along < story.seam_width)
+            tip = first - story.front + (last - first + 2 * story.front) * u
+            left = 1 - line * np.clip((tip - run) / story.front + 0.5, 0, 1)
+            return [g * left for g in state]
+        kept = [g * ~gone for g in state]
+        if what == "broken" or u >= 1:
+            return kept
+        d = story.drift_by * float(ease_inout(u))
+        crumble = np.random.default_rng(i).random(gone.shape) >= u * u  # one by one, late
+        moved = [
+            ndimage.shift(g * gone * crumble, (-d * math.sin(a), d * math.cos(a)), order=0)
+            for g in state
+        ]
+        return [k + m for k, m in zip(kept, moved, strict=True)]
+
     def state(self, name, tb, length, t):
         """(ink, alive, memory) to draw."""
         story = self.story
         u = tb / length if length else 1.0
         if name[-1].isdigit():
             i, what = int(name[-1]) - 1, name[:-1]
+            if what != "heal" and self.cuts[i]["kind"] == "half":
+                return self.halved(i, what, ease_out(u) if what == "apart" else u)
             if what == "crack":
                 return self.cracked(i, u, 0.0)
             if what in ("apart", "broken"):
