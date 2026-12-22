@@ -130,6 +130,18 @@ void main(){
 const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
 const PAPER = "#f4f0e8", GOLD = "#c39a3e";
 
+// Who goes where: places `to` in the order of the pieces standing `at`, swapped
+// until no swap makes the ways shorter, so that pieces do not cross.
+export function settle(at, to) {
+  const p = to.slice(), d = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+  for (let again = true; again;) {
+    again = false;
+    for (let i = 0; i < p.length; i++) for (let j = i + 1; j < p.length; j++)
+      if (d(at[i], p[j]) + d(at[j], p[i]) < d(at[i], p[i]) + d(at[j], p[j]) - 1e-6) { [p[i], p[j]] = [p[j], p[i]]; again = true; }
+  }
+  return p;
+}
+
 export const LIFE = {
   growing: 34, idle: 5,  // steps a second while a piece grows, and once it is whole
   settle: 290, sprout: 420,  // steps before a cut piece, or a single cell, counts as whole
@@ -278,7 +290,7 @@ export function mount(el, fig, opt = {}) {
   let last = 0, dead = false, seen = true, touched = false, mark = null, clock = 0;
 
   class Living {
-    constructor(b, x, y, s) { this.b = b; this.x = x; this.y = y; this.s = s; this.to = [x, y, s]; this.fade = 1; this.busy = 0; this.due = 0; this.away = false;
+    constructor(b, x, y, s) { this.b = b; this.x = x; this.y = y; this.s = s; this.to = [x, y, s]; this.mx = this.my = 0; this.fade = 1; this.busy = 0; this.due = 0; this.away = false;
       this.d = new Float32Array(N * 2); this.has = new Uint8Array(N); this.tex = tex(gl.NEAREST); this.put(fields(b, this.d, this.has, 1, LIFE.gold)); this.few = this.dots(); }
     put(f) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.tex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.FLOAT, f); }
     live(steps) {
@@ -302,9 +314,8 @@ export function mount(el, fig, opt = {}) {
     return Array.from({length: n}, (_, i) => { const row = (i / c) | 0, m = row === r - 1 ? n - c * (r - 1) : c;
       return [w / 2 + (i % c - (m - 1) / 2) * W * 0.93 * s, h / 2 + (row - (r - 1) / 2) * H * 0.93 * s, s]; });
   };
-  const place = snap => { const p = slots(all.length), by = (x0, y0, x1, y1) => (y0 - y1) * 3 + x0 - x1;
-    all.sort((a, b) => by(a.x, a.y, b.x, b.y)); p.sort((a, b) => by(a[0], a[1], b[0], b[1]));  // paths that cross little
-    all.forEach((a, i) => { a.to = p[i]; if (snap) [a.x, a.y, a.s] = a.to; }); if (ghost) [ghost.x, ghost.y, ghost.s] = p[0]; };
+  const place = snap => { const p = settle(all.map(a => [a.x + a.mx * a.s, a.y + a.my * a.s]), slots(all.length));
+    all.forEach((a, i) => { a.to = p[i]; a.mx = a.my = 0; if (snap) [a.x, a.y, a.s] = a.to; }); if (ghost) [ghost.x, ghost.y, ghost.s] = p[0]; };
   const set = (body, busy) => { for (const a of [...all, ...gone]) a.lose(); gone = []; size(); const [x, y, s] = slots(1)[0], a = new Living(body, x, y, s); a.busy = busy; all = [a]; asked = null; place(true); };
   const start = one => one ? set(count(Body.seed(meta, null, seeds++)), LIFE.sprout) : set(grown(), 0);
   const scrap = (n, r0, q0) => {  // the n cells of the whole figure nearest to a place, alone
@@ -347,6 +358,7 @@ export function mount(el, fig, opt = {}) {
         const nb = new Body(meta, null, null, seeds++); nb.t = b.t; nb.born.fill(1e6);
         for (const p of list) { nb.s.set(b.s.subarray(p * C, p * C + C), p * C); nb.born[p] = b.born[p]; }
         const l = new Living(count(nb), a.x, a.y, a.s); l.busy = LIFE.settle;
+        for (const p of list) { l.mx += (p % W + 0.5 - W / 2) / list.length; l.my += ((p / W | 0) + 0.5 - H / 2) / list.length; }  // the middle of the piece, in cells
         if (i < room && (i === 0 || list.length >= LIFE.least)) born.push(l); else { l.vy = 0; gone.push(l); }  // too small, or no room: it falls
       });
       all.splice(all.indexOf(a), 1); a.lose();

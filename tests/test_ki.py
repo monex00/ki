@@ -57,6 +57,19 @@ def test_javascript_is_the_numpy_rule(fig, start, tmp_path):
     np.testing.assert_allclose(f[on][:, :3], want[on][:, :3], atol=3e-3)
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_pieces_do_not_cross():
+    """The right-hand piece goes to the right, however big it is or high it stands."""
+    js = (ROOT / "public/living.js").as_uri()
+    code = (
+        f"const {{settle}} = await import({json.dumps(js)});"
+        "console.log(JSON.stringify([settle([[60, 40], [40, 60]], [[0, 50], [100, 50]]),"
+        "settle([[60, 40], [40, 60]], [[50, 0], [50, 100]])]))"
+    )
+    out = subprocess.run(["node", "--input-type=module", "-e", code], capture_output=True, text=True, check=True)
+    assert json.loads(out.stdout) == [[[100, 50], [0, 50]], [[50, 0], [50, 100]]]
+
+
 def test_training_uses_the_same_rule(fig):
     torch = pytest.importorskip("torch")
     from learn import NCA
