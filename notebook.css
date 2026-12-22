@@ -264,3 +264,8 @@ span[data-orientation].bg-blue-500 {
 .js-plotly-plot .modebar-group {
   background: transparent !important;
 }
+
+/* a full-width slider: keep the label off the track */
+.mo-label.flex-col > div + div {
+  margin-top: 1.1rem !important;
+}

@@ -1,0 +1,21 @@
+# The figures of the page. grid: cells down, across. seed: the first cell.
+# k: pixels of the drawing per cell; span: pixels from black to white on each
+# side of a line (the drawing is a distance to the line, not a tone).
+
+[[figure]]
+name = "heart"
+title = "The heart"
+grid = [76, 60]
+seed = [38, 30]
+k = 24
+span = 5.0
+ink = "#383b3e"
+
+[[figure]]
+name = "wave"
+title = "The Great Wave"
+grid = [66, 92]
+seed = [23, 46]
+k = 20
+span = 5.0
+ink = "#1b4066"

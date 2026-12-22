@@ -1,8 +1,13 @@
+# output
 out/
+site/
+
+# python
 __pycache__/
+*.py[cod]
 .venv/
-__marimo__/
 .pytest_cache/
 .ruff_cache/
-*.mp4
-*.pt
+
+# marimo
+__marimo__/

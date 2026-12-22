@@ -1,0 +1,61 @@
+name: pages
+
+# The browser pages are the only thing published. They are rebuilt from the
+# notebooks on every push, so what runs in the browser can never drift from the
+# source: ki.py is the site root, ki_classic.py (the same notebook, no CSS)
+# lives under /classic/. public/ is copied next to each page by the export.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install
+        # torch only for the test that holds the training to the notebook's rule
+        run: |
+          uv sync
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Test the claims
+        run: uv run --no-sync pytest -q
+      - name: Guard the notebooks
+        # Runs every cell as marimo does: a broken cell fails here.
+        run: |
+          uv run --no-sync marimo export html ki.py -o /tmp/check.html --no-sandbox
+          uv run --no-sync marimo export html ki_classic.py -o /tmp/check_classic.html --no-sandbox
+      - name: Export the pages
+        run: |
+          uv run --no-sync marimo export html-wasm ki.py -o site/ --mode run --no-sandbox
+          uv run --no-sync marimo export html-wasm ki_classic.py -o site/classic/ --mode run --no-sandbox
+          uv run --no-sync python tools/cover.py site/index.html site/classic/index.html
+          rm -f site/*.md site/classic/*.md  # notes marimo leaves next to the page
+          touch site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

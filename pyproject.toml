@@ -1,40 +1,27 @@
 [project]
 name = "ki"
-version = "0.1.0"
-description = "A form grows from one cell and repairs itself when cut: a neural cellular automaton with a wound signal, in a reactive marimo notebook"
+version = "0.2.0"
+description = "Drawings made of cells that heal when you cut them: a neural cellular automaton in a reactive marimo notebook"
 requires-python = ">=3.12"
 dependencies = [
+    "anywidget>=0.9",
     "marimo>=0.25.0",
-    "matplotlib>=3.10",
     "numpy>=2.2",
     "pillow>=11",
-    "scipy>=1.15",
 ]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.15"]
-# Training only (train.py, molab). Locally the CPU wheels: no CUDA download,
-# and the local GPU stays unused.
-train = ["torch>=2.9"]
-
-[tool.uv]
-default-groups = ["dev", "train"]
-
-[tool.uv.sources]
-torch = [{ index = "pytorch-cpu" }]
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
+train = ["torch>=2.9"]  # only learn.py
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.ruff]
-line-length = 100
+line-length = 120
 
 [tool.ruff.lint.per-file-ignores]
-# marimo writes a bare `return` at the end of every cell
-"{ki.py,molab/*.py}" = ["PLR1711", "B018"]  # and shows a cell's last expression
+# marimo writes a bare `return` at the end of a cell and shows its last expression
+"ki*.py" = ["PLR1711", "B018"]
+"tests/*.py" = ["I001"]
